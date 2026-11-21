@@ -194,6 +194,19 @@ windows, read state, act, and verify.
 
 Notes:
 
+- `get_window_state` accepts `detail` (`both` | `screenshot` | `tree`, default `both`) and
+  `compact` (default `true`). Screenshots are dramatically cheaper than the
+  accessibility tree: on a full YouTube page the tree is ~120k characters
+  (~30k tokens) while the JPEG costs ~1.3k tokens and 150 ms instead of 2.2 s.
+  Use `detail: "screenshot"` for visual checks and `detail: "tree"` to locate an
+  element. `compact: true` drops `AutomationId`, `Raise`-only action lines and
+  long descriptions, cutting the tree by roughly a third.
+- Every snapshot stays in the conversation, so the cumulative cost grows with
+  each call. Re-read state only after actions that change the screen.
+- `launch_app` brings the new window to the foreground and waits (up to 6 s)
+  until it has laid out UI, then reports `ready`. Keyboard input is only sent
+  after activation is confirmed: if a window refuses the foreground, the call
+  fails instead of typing into another app.
 - Tool calls are the user's consent: the MCP layer auto-approves the single
   approval prompt the helper raises for `launch_app` and computer audio.
 - `codemode: false` is recommended so OpenCode passes screenshots to the model

@@ -136,30 +136,59 @@ fn dispatch_tool(app: &mut App, name: &str, args: &Value) -> Result<Vec<Value>, 
         }
         "get_window_state" => {
             let window_id = window_id_arg(args)?;
+            let detail = args
+                .get("detail")
+                .and_then(Value::as_str)
+                .unwrap_or("both");
+            let compact = args
+                .get("compact")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             let include_text = args
                 .get("include_text")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
+            let (screenshot, tree) = match detail {
+                "screenshot" => (true, false),
+                "tree" => (false, true),
+                _ => (true, true),
+            };
             let state = call_helper(
                 app,
                 "get_window_state",
                 &json!({
                     "window": { "id": window_id },
-                    "include_screenshot": true,
-                    "include_text": include_text,
+                    "include_screenshot": screenshot,
+                    "include_tree": tree,
+                    "include_text": include_text && tree,
+                    "compact": compact,
                 }),
             )?;
             let mut blocks = Vec::new();
-            blocks.push(text(window_state_text(&state)));
-            if let Some(url) = state
-                .get("screenshots")
-                .and_then(Value::as_array)
-                .and_then(|shots| shots.first())
-                .and_then(|shot| shot.get("url"))
-                .and_then(Value::as_str)
-            {
-                if let Some(block) = image_block(url) {
-                    blocks.push(block);
+            if tree {
+                blocks.push(text(window_state_text(&state)));
+            } else {
+                let shot = state
+                    .get("screenshots")
+                    .and_then(Value::as_array)
+                    .and_then(|shots| shots.first());
+                blocks.push(text(format!(
+                    "window id={window_id} screenshot only: {}x{} (coordinates are relative to this image)",
+                    shot.and_then(|s| s.get("width")).and_then(Value::as_i64).unwrap_or(0),
+                    shot.and_then(|s| s.get("height")).and_then(Value::as_i64).unwrap_or(0),
+                )));
+            }
+            if screenshot {
+                if let Some(url) = state
+                    .get("screenshots")
+                    .and_then(Value::as_array)
+                    .and_then(|shots| shots.first())
+                    .and_then(|shot| shot.get("url"))
+                    .and_then(Value::as_str)
+                {
+                    if let Some(block) = image_block(url) {
+                        blocks.push(block);
+                    }
                 }
             }
             Ok(blocks)
@@ -302,10 +331,17 @@ fn dispatch_tool(app: &mut App, name: &str, args: &Value) -> Result<Vec<Value>, 
         "launch_app" => {
             let app_name = string_arg(args, "app")?;
             let window = call_helper(app, "launch_app", &json!({ "app": app_name }))?;
+            let ready = window.get("ready").and_then(Value::as_bool).unwrap_or(false);
             Ok(vec![text(format!(
-                "launched {} -> id={} title={:?}",
+                "launched {} -> id={} ready={}{} title={:?}",
                 app_name,
                 window.get("id").and_then(Value::as_i64).unwrap_or(-1),
+                ready,
+                if ready {
+                    ""
+                } else {
+                    " (still initializing; call get_window_state before sending input)"
+                },
                 window
                     .get("title")
                     .and_then(Value::as_str)
@@ -569,16 +605,27 @@ fn tool_specs() -> Vec<Value> {
         tool(
             "get_window_state",
             "Capture a window and return a JPEG screenshot plus its accessibility tree. \
-             The tree contains roles, names, states, values, secondary actions and [ID: n] \
-             element indices. Coordinates for click/scroll/drag are relative to the returned \
-             screenshot (0,0 = top-left).",
+             The tree lists roles, names, states, values, secondary actions and [ID: n] element \
+             indices. Coordinates for click/scroll/drag are relative to the screenshot (0,0 = top-left). \
+             Screenshots cost far fewer tokens than the tree: use detail='screenshot' when you only \
+             need to look, detail='tree' when you only need to find an element, and detail='both' \
+             for a full inspection. compact=true (default) drops redundant details from the tree.",
             json!({
                 "type": "object",
                 "properties": {
                     "window_id": window_id,
+                    "detail": {
+                        "type": "string",
+                        "enum": ["both", "screenshot", "tree"],
+                        "description": "What to return. 'screenshot' is the cheapest; 'both' is the default."
+                    },
+                    "compact": {
+                        "type": "boolean",
+                        "description": "Drop redundant tree details such as AutomationId, 'Raise' actions and long descriptions. Defaults to true."
+                    },
                     "include_text": {
                         "type": "boolean",
-                        "description": "Include document text and selected text. Defaults to true."
+                        "description": "Include document text and selected text in the tree response. Defaults to true."
                     }
                 },
                 "required": ["window_id"],

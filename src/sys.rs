@@ -22,10 +22,10 @@ use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CON
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow,
+    BringWindowToTop, EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow, ShowWindow,
-    GWL_EXSTYLE, SW_RESTORE, SW_SHOWNORMAL, WS_EX_TOOLWINDOW,
+    GA_ROOT, GWL_EXSTYLE, SW_RESTORE, SW_SHOWNORMAL, WS_EX_TOOLWINDOW,
 };
 
 pub const EXCLUDED_CLASSES: &[&str] = &[
@@ -324,33 +324,55 @@ pub fn primary_monitor() -> isize {
 }
 
 /// Raise and focus a window, attaching to the foreground thread when needed.
+/// Raise and focus a window, confirming that it really became foreground.
+///
+/// Keyboard input always goes to the foreground window, so silently continuing
+/// after a failed activation would type into whatever window happens to be in
+/// front. The caller gets an error instead and no input is synthesized.
 pub fn activate(hwnd: HWND) -> Result<(), String> {
     unsafe {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
-        let fg = GetForegroundWindow();
-        if fg == hwnd {
+        if foreground_is(hwnd) {
             let _ = BringWindowToTop(hwnd);
             return Ok(());
         }
-        let fg_tid = GetWindowThreadProcessId(fg, None);
         let own_tid = windows::Win32::System::Threading::GetCurrentThreadId();
-        let attached = fg_tid != 0 && fg_tid != own_tid && AttachThreadInput(own_tid, fg_tid, true).as_bool();
-        let _ = SetForegroundWindow(hwnd);
-        let _ = BringWindowToTop(hwnd);
-        let _ = SetActiveWindow(hwnd);
-        let _ = SetFocus(Some(hwnd));
-        if attached {
-            let _ = AttachThreadInput(own_tid, fg_tid, false);
-        }
-        if GetForegroundWindow() == hwnd {
-            Ok(())
-        } else {
-            // Fall back to a best-effort raise; some windows refuse foreground.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(900);
+        loop {
+            let fg = GetForegroundWindow();
+            let fg_tid = GetWindowThreadProcessId(fg, None);
+            let attached = fg_tid != 0 && fg_tid != own_tid && AttachThreadInput(own_tid, fg_tid, true).as_bool();
             let _ = SetForegroundWindow(hwnd);
-            Ok(())
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetActiveWindow(hwnd);
+            let _ = SetFocus(Some(hwnd));
+            if attached {
+                let _ = AttachThreadInput(own_tid, fg_tid, false);
+            }
+            if foreground_is(hwnd) {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(60));
         }
+        Err(format!(
+            "window {} could not be activated; keyboard and pointer input was not sent (another window holds the foreground)",
+            hwnd.0 as i64
+        ))
+    }
+}
+
+fn foreground_is(hwnd: HWND) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            return false;
+        }
+        fg == hwnd || GetAncestor(fg, GA_ROOT) == hwnd
     }
 }
 

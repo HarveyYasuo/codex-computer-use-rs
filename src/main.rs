@@ -624,25 +624,33 @@ impl App {
             self.shots.insert(window.id, shot);
         }
 
-        let uia_started = Instant::now();
-        let snapshot = self.uia()?.snapshot(window.id, window.hwnd, include_text, walk_budget)?;
-        eprintln!(
-            "codex-computer-use: accessibility {} nodes in {}ms",
-            snapshot.nodes.len(),
-            uia_started.elapsed().as_millis()
-        );
-        let accessibility = AccessibilityState {
-            tree: snapshot.tree,
-            focused_element: snapshot.focused_element,
-            selected_text: snapshot.selected_text,
-            selected_elements: snapshot.selected_elements,
-            document_text: snapshot.document_text,
+        let compact = arg_bool(params, "compact").unwrap_or(false);
+        let include_tree = arg_bool(params, "include_tree").unwrap_or(true);
+        let accessibility = if include_tree {
+            let uia_started = Instant::now();
+            let snapshot = self
+                .uia()?
+                .snapshot(window.id, window.hwnd, include_text, walk_budget, compact)?;
+            eprintln!(
+                "codex-computer-use: accessibility {} nodes in {}ms",
+                snapshot.nodes.len(),
+                uia_started.elapsed().as_millis()
+            );
+            Some(AccessibilityState {
+                tree: snapshot.tree,
+                focused_element: snapshot.focused_element,
+                selected_text: snapshot.selected_text,
+                selected_elements: snapshot.selected_elements,
+                document_text: snapshot.document_text,
+            })
+        } else {
+            None
         };
 
         let state = WindowState {
             window: window.to_protocol(),
             screenshots,
-            accessibility: Some(accessibility),
+            accessibility,
         };
         serde_json::to_value(state).map_err(|error| format!("encoding window state failed: {error}"))
     }
@@ -683,6 +691,31 @@ impl App {
             ));
         }
         Ok((origin_x + local_x, origin_y + local_y))
+    }
+
+    /// Bring a freshly launched window to the foreground and wait until it has
+    /// laid out UI, so the very next input call cannot race window startup.
+    fn ready_window(&mut self, window: &sys::WindowInfo) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut ready = false;
+        while Instant::now() < deadline {
+            if sys::activate(window.hwnd).is_ok() {
+                let has_content = self
+                    .uia()
+                    .map(|uia| uia.has_content(window.hwnd))
+                    .unwrap_or(false);
+                if has_content {
+                    ready = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let mut value = json!(window.to_protocol());
+        if let Some(object) = value.as_object_mut() {
+            object.insert("ready".to_string(), json!(ready));
+        }
+        value
     }
 
     fn click(&mut self, params: &Value) -> Result<Value, String> {
@@ -831,18 +864,18 @@ impl App {
                     .iter()
                     .find(|window| window.exe.to_ascii_lowercase().contains(hint))
                 {
-                    return Ok(json!(window.to_protocol()));
+                    return Ok(self.ready_window(window));
                 }
             }
             if let Some(window) = fresh
                 .iter()
                 .find(|window| !window.exe.eq_ignore_ascii_case("ApplicationFrameHost.exe"))
             {
-                return Ok(json!(window.to_protocol()));
+                return Ok(self.ready_window(window));
             }
             if hint.is_none() && started.elapsed() > Duration::from_secs(2) {
                 if let Some(window) = fresh.first() {
-                    return Ok(json!(window.to_protocol()));
+                    return Ok(self.ready_window(window));
                 }
             }
         }
@@ -850,7 +883,7 @@ impl App {
         // Last chance: any new window, even if the exe name did not match.
         let windows = sys::list_windows();
         if let Some(window) = windows.iter().find(|window| !before.contains(&window.id)) {
-            return Ok(json!(window.to_protocol()));
+            return Ok(self.ready_window(window));
         }
         Err(format!("launched app did not expose a targetable window: {app}").into())
     }

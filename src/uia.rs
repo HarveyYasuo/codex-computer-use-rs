@@ -227,6 +227,14 @@ impl Uia {
             .map_err(|e| format!("UI Automation could not attach to the window: {e}"))
     }
 
+    /// Cheap readiness probe: the window exposes at least one child element.
+    pub fn has_content(&self, hwnd: HWND) -> bool {
+        let Ok(root) = self.element_from_handle(hwnd) else {
+            return false;
+        };
+        unsafe { self.walker.GetFirstChildElementBuildCache(&root, &self.cache) }.is_ok()
+    }
+
     /// Build the accessibility snapshot for a window.
     pub fn snapshot(
         &mut self,
@@ -234,6 +242,7 @@ impl Uia {
         hwnd: HWND,
         include_text: bool,
         walk_budget: std::time::Duration,
+        compact: bool,
     ) -> Result<Snapshot, String> {
         let root = self.element_from_handle(hwnd)?;
         let mut nodes = Vec::new();
@@ -250,7 +259,7 @@ impl Uia {
             text.push('\n');
         }
         for node in &nodes {
-            render_node(&mut text, node);
+            render_node(&mut text, node, compact);
         }
         if truncated {
             text.push_str("(truncated: the accessibility tree exceeded the helper's traversal limit)\n");
@@ -689,7 +698,7 @@ fn text_from_ranges(array: &IUIAutomationTextRangeArray) -> Option<String> {
     }
 }
 
-fn render_node(out: &mut String, node: &Node) {
+fn render_node(out: &mut String, node: &Node, compact: bool) {
     let indent = "  ".repeat(node.depth.min(MAX_DEPTH));
     if node.index == usize::MAX {
         out.push_str(&format!("{indent}{}\n", node.role));
@@ -709,19 +718,41 @@ fn render_node(out: &mut String, node: &Node) {
         out.push_str(&format!(" ({})", states.join(", ")));
     }
     out.push_str(&format!(" [ID: {}]", node.index));
-    if !node.automation_id.is_empty() {
+    if !node.automation_id.is_empty() && !compact {
         out.push_str(&format!(", AutomationId: {}", escape(&node.automation_id)));
     }
     out.push('\n');
-    if !node.description.is_empty() {
-        out.push_str(&format!("{indent}  Description: {}\n", escape(&node.description)));
+
+    let limit = if compact { 160 } else { 2_000 };
+    let description = clamp(&node.description, limit);
+    let value = clamp(&node.value, limit);
+    if !description.is_empty() && description != node.name {
+        out.push_str(&format!("{indent}  Description: {}\n", escape(&description)));
     }
-    if !node.value.is_empty() && node.value != node.name {
-        out.push_str(&format!("{indent}  Value: {}\n", escape(&node.value)));
+    if !value.is_empty() && value != node.name && value != description {
+        out.push_str(&format!("{indent}  Value: {}\n", escape(&value)));
     }
-    if !node.actions.is_empty() {
-        out.push_str(&format!("{indent}  Secondary Actions: {}\n", node.actions.join(", ")));
+    let actions: Vec<&str> = if compact {
+        node.actions
+            .iter()
+            .map(String::as_str)
+            .filter(|action| !action.eq_ignore_ascii_case("raise"))
+            .collect()
+    } else {
+        node.actions.iter().map(String::as_str).collect()
+    };
+    if !actions.is_empty() {
+        out.push_str(&format!("{indent}  Secondary Actions: {}\n", actions.join(", ")));
     }
+}
+
+fn clamp(value: &str, limit: usize) -> String {
+    if value.chars().count() <= limit {
+        return value.to_string();
+    }
+    let mut out: String = value.chars().take(limit).collect();
+    out.push('…');
+    out
 }
 
 fn escape(value: &str) -> String {
