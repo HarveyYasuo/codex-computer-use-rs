@@ -1,0 +1,172 @@
+# codex-computer-use-rs
+
+A Rust reimplementation of the Windows computer-use helpers shipped with the
+Codex desktop app:
+
+- `codex-computer-use.exe` — window-targeted helper (`list_windows`,
+  `get_window_state`, `click_element`, …)
+- `codex-computer-use-swift.exe` — full-desktop helper (`desktop_get_screenshot`,
+  `desktop_click`, …)
+
+Both are reimplemented here as a single self-contained binary that speaks the
+exact JSON-lines stdio protocol used by `@oai/cua`.
+
+## Protocol
+
+The helper is spawned by the JavaScript layer and talks over stdin/stdout, one
+JSON object per line:
+
+```
+-> {"id":1,"method":"list_windows","params":{},"meta":{"x-oai-cua-request-budget-ms":10000}}
+<- {"id":1,"ok":true,"result":[{"app":"process:notepad.exe","id":123456,"title":"Untitled - Notepad"}]}
+<- {"id":2,"ok":false,"error":"window 123456 is no longer available"}
+```
+
+An approval response replaces `result`:
+
+```
+<- {"id":3,"ok":false,"error":"computer use requires approval",
+    "approvalRequest":{"app":"process:notepad.exe","displayName":"Notepad",
+                       "riskLevel":"low","allowPersistentApproval":true}}
+```
+
+The client retries the same call with
+`meta["x-oai-cua-approved-app"] = <app>`. Launching an app requires approval, and
+so does computer-audio recording (`app: "computer-audio"`).
+
+### Window API
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `list_windows` | – | `Window[]` |
+| `list_apps` | – | `{id, displayName, windows, isRunning}[]` |
+| `get_window` | `{id, app?}` | `Window` |
+| `get_window_state` | `{window, include_screenshot, include_text}` | `{window, screenshots, accessibility}` |
+| `activate_window` | `{window}` | `null` |
+| `click` | `{window, x, y, screenshotId?, click_count, mouse_button}` | `null` |
+| `click_element` | `{window, element_index, click_count, mouse_button}` | `null` |
+| `scroll` | `{window, x, y, screenshotId?, scrollX, scrollY}` | `null` |
+| `scroll_element` | `{window, element_index, scrollX, scrollY}` | `null` |
+| `drag` | `{window, from_x, from_y, to_x, to_y, screenshotId?}` | `null` |
+| `type_text` | `{window, text}` | `null` |
+| `press_key` | `{window, key}` | `null` |
+| `perform_secondary_action` | `{window, element_index, action}` | `null` |
+| `set_value` | `{window, element_index, value}` | `null` |
+| `launch_app` | `{app}` | `Window` (after approval) |
+| `start_audio_recording` | `{max_duration_ms}` | `null` |
+| `stop_audio_recording` | – | `{filepath}` |
+| `diagnostic_state` | – | object |
+| `end_turn` / `close` | – | `null` |
+
+`Window = {app, id, title?}`; `id` is the raw `HWND`. Coordinates are relative
+to the screenshot returned by `get_window_state` (`originX`/`originY` are the
+screen position of that image).
+
+`get_window_state` returns:
+
+```jsonc
+{
+  "window": { "app": "process:notepad.exe", "id": 123456, "title": "Untitled - Notepad" },
+  "screenshots": [{
+    "id": "screenshot-0", "zIndex": 0,
+    "url": "data:image/jpeg;base64,...",
+    "originX": 640, "originY": 360, "width": 1430, "height": 748
+  }],
+  "accessibility": {
+    "tree": "Window: \"…\"\n- window \"…\" [ID: 0]\n  …",
+    "focused_element": "text field \"Search\"",
+    "document_text": "…", "selected_text": "…", "selected_elements": ["…"]
+  }
+}
+```
+
+### Desktop API
+
+`desktop_get_screenshot` returns `{url}` (absolute screen coordinates, all
+monitors). Input methods take `operation_id` and optional `drag_id`:
+`desktop_click`, `desktop_scroll`, `desktop_move`, `desktop_mouse_down`,
+`desktop_mouse_up`, `desktop_type_text`, `desktop_press_key`, `desktop_paste`,
+`desktop_cancel`, `desktop_close`, `desktop_cleanup_mouse_up`.
+
+## Build and run
+
+```powershell
+cargo build --release
+target\release\codex-computer-use-rs.exe --parent-pid <codex-pid>
+```
+
+The helper exits when its parent process exits, and exits with code **130** when
+the user presses the physical Escape key (injected Escape events are ignored),
+which the client maps to:
+
+> Computer Use was stopped by the user with the physical Escape key.
+
+`SKY_ENABLE_AUDIO=1` exposes the audio methods. `--help` and `--version` are
+available for manual use.
+
+## Architecture
+
+| Module | Responsibility |
+| --- | --- |
+| `protocol.rs` | JSON-lines envelopes, request parsing, argument helpers |
+| `sys.rs` | window enumeration/filtering, process identity, DWM bounds, activation, clipboard, Start Menu catalog |
+| `capture.rs` | Windows.Graphics.Capture (free-threaded frame pool + `TryGetNextFrame`) with a GDI fallback, JPEG encoding |
+| `uia.rs` | cached UI Automation tree, element state, document/selected text, native actions |
+| `input.rs` | `SetCursorPos` + `SendInput` mouse/keyboard, key-chord parser, verified clipboard paste |
+| `audio.rs` | WASAPI loopback capture resampled to 24 kHz stereo 16-bit WAV |
+| `interrupt.rs` | low-level keyboard hook for the physical Escape interrupt |
+
+### Fidelity notes
+
+- **Wire contract** is derived from the shipped `@oai/cua` 0.2.6 client and its
+  `window2`/`desktop` type definitions; method names, parameter shapes, result
+  validation, timeouts (10 s default, 15 s for screenshot/type/paste/launch) and
+  the approval envelope match.
+- **Capture** uses `GraphicsCaptureItem` → `Direct3D11CaptureFramePool` →
+  `ID3D11Texture2D` → JPEG, with `SetIsCursorCaptureEnabled(true)` and
+  `SetIsBorderRequired(false)`, falling back to GDI when WGC is unavailable
+  (minimized windows, unsupported compositions).
+- **Accessibility** uses a UIA cache request (`TreeScope_Subtree`, properties +
+  patterns) walked through the control view, and renders role/name/states/value,
+  `[ID: n]` element indices, secondary actions, document text and selected text.
+  The traversal is bounded by node count and the request budget so slow trees
+  cannot exceed the client timeout.
+- **Input** reproduces the observed `SendInput` path, button aliases
+  (`left/right/middle`, `l/r/m`), 1–3 click counts, wheel scrolling, drag
+  interpolation, verified clipboard paste (`Ctrl+V` after reading the clipboard
+  back) with a Unicode-typing fallback, and X11-style key chords
+  (`Control_L+Shift_L+period`, `KP_0`, `Return`, …). Positive scroll deltas
+  scroll down/right as documented; `window2.scroll` takes pixel deltas while
+  `desktop_scroll` takes wheel units (`120` = one notch). Desktop coordinates
+  are screenshot-relative and offset by the virtual-screen origin.
+- **Audio** enumerates the default render endpoint, initializes WASAPI loopback
+  in shared mode, converts the mix format to 16-bit and resamples to 24 kHz
+  stereo, writing `codex-computer-use-audio-<pid>-<ts>.wav` in the temp directory.
+
+### Intentionally not implemented
+
+- The "Codex is using your computer / Esc to cancel" composition overlay pill and
+  its system-cursor manager child process. `--system-cursor-manager` is accepted
+  and returns immediately.
+- Authenticode signer/publisher verification and browser-URL policy for the app
+  catalog; `launch_app` uses `ShellExecuteW` plus approval prompts.
+- Codex `config.toml` / notify-hook rewriting and the cross-turn interrupt marker
+  files, which belong to the surrounding Codex client rather than the helper.
+- Excel/Word native paste and background `IWebBrowser2` navigation from the Swift
+  helper; paste uses the standard clipboard path.
+
+The accessibility tree's exact prose layout is not byte-identical to the
+shipped helper (the client treats it as opaque text), but carries the same
+information and the same `[ID: n]` element indexing used by
+`click_element`/`set_value`/`perform_secondary_action`.
+
+## Tests
+
+```powershell
+cargo test          # protocol, key parsing, coordinate and naming helpers
+```
+
+Manual protocol smoke tests live outside the repository and exercise
+window enumeration, screenshots, tree snapshots, click/type/paste round-trips,
+`set_value`, stale-screenshot and out-of-bounds rejection, approval retries, and
+WASAPI loopback with real system audio.

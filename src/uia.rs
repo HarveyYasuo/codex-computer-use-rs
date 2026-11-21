@@ -1,0 +1,725 @@
+//! UI Automation: accessibility tree snapshot plus native element actions.
+//!
+//! The tree text mirrors the information the shipped helper exposes: role,
+//! name, state flags, value/description, available secondary actions and a
+//! stable `[ID: n]` that maps to the `element_index` accepted by
+//! `click_element` / `set_value` / `perform_secondary_action`.
+
+use std::collections::HashMap;
+
+use windows::core::{GUID, Interface};
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CLSCTX_INPROC_SERVER,
+};
+use windows::Win32::UI::Accessibility::{
+    IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
+    IUIAutomationLegacyIAccessiblePattern, IUIAutomationRangeValuePattern,
+    IUIAutomationScrollItemPattern, IUIAutomationScrollPattern, IUIAutomationTextPattern,
+    IUIAutomationTextRangeArray, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
+    IUIAutomationValuePattern, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+    IUIAutomationSelectionItemPattern, AutomationElementMode_Full,
+    ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, ScrollAmount_LargeIncrement,
+    ScrollAmount_NoAmount, ScrollAmount_SmallIncrement, ToggleState_Indeterminate, ToggleState_Off,
+    ToggleState_On, TreeScope_Subtree,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId,
+    UIA_CalendarControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
+    UIA_ControlTypePropertyId, UIA_CustomControlTypeId, UIA_DataGridControlTypeId,
+    UIA_DataItemControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId, UIA_HeaderControlTypeId,
+    UIA_HeaderItemControlTypeId, UIA_HelpTextPropertyId, UIA_ImageControlTypeId,
+    UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
+    UIA_IsPasswordPropertyId, UIA_ItemStatusPropertyId, UIA_ListControlTypeId,
+    UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PaneControlTypeId,
+    UIA_ProgressBarControlTypeId, UIA_RadioButtonControlTypeId, UIA_RangeValuePatternId,
+    UIA_ScrollBarControlTypeId, UIA_ScrollItemPatternId, UIA_ScrollPatternId,
+    UIA_SelectionItemPatternId, UIA_SliderControlTypeId, UIA_SpinnerControlTypeId,
+    UIA_SplitButtonControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TextControlTypeId, UIA_TextPatternId, UIA_ThumbControlTypeId, UIA_TogglePatternId,
+    UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId, UIA_TreeControlTypeId,
+    UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+    UIA_LegacyIAccessiblePatternId,
+};
+
+/// `CLSID_CUIAutomation` — the legacy (non-8) UIA client factory.
+const CLSID_CUIAUTOMATION: GUID = GUID::from_u128(0xff48dba4_60ef_4201_aa87_54103eef594e);
+
+const MAX_DEPTH: usize = 48;
+const MAX_NODES: usize = 1500;
+const MAX_TEXT: usize = 24_000;
+
+#[derive(Debug, Clone, Default)]
+pub struct Node {
+    pub index: usize,
+    pub depth: usize,
+    pub role: String,
+    pub name: String,
+    pub automation_id: String,
+    pub value: String,
+    pub description: String,
+    pub states: Vec<String>,
+    pub actions: Vec<String>,
+    pub rect: RECT,
+    pub offscreen: bool,
+}
+
+pub struct Snapshot {
+    pub tree: String,
+    pub nodes: Vec<Node>,
+    pub focused_element: Option<String>,
+    pub selected_text: Option<String>,
+    pub selected_elements: Option<Vec<String>>,
+    pub document_text: Option<String>,
+}
+
+pub struct Uia {
+    automation: IUIAutomation,
+    walker: IUIAutomationTreeWalker,
+    cache: IUIAutomationCacheRequest,
+    snapshots: HashMap<i64, (Vec<Node>, Vec<IUIAutomationElement>)>,
+}
+
+fn role_for(control_type: i32) -> &'static str {
+    let id = control_type;
+    if id == UIA_ButtonControlTypeId.0 {
+        "button"
+    } else if id == UIA_CalendarControlTypeId.0 {
+        "calendar"
+    } else if id == UIA_CheckBoxControlTypeId.0 {
+        "checkbox"
+    } else if id == UIA_ComboBoxControlTypeId.0 {
+        "combo box"
+    } else if id == UIA_EditControlTypeId.0 {
+        "text field"
+    } else if id == UIA_ImageControlTypeId.0 {
+        "image"
+    } else if id == UIA_ListItemControlTypeId.0 {
+        "list item"
+    } else if id == UIA_ListControlTypeId.0 {
+        "list"
+    } else if id == UIA_MenuControlTypeId.0 {
+        "menu"
+    } else if id == UIA_MenuBarControlTypeId.0 {
+        "menu bar"
+    } else if id == UIA_MenuItemControlTypeId.0 {
+        "menu item"
+    } else if id == UIA_ProgressBarControlTypeId.0 {
+        "progress bar"
+    } else if id == UIA_RadioButtonControlTypeId.0 {
+        "radio button"
+    } else if id == UIA_ScrollBarControlTypeId.0 {
+        "scroll bar"
+    } else if id == UIA_SliderControlTypeId.0 {
+        "slider"
+    } else if id == UIA_SpinnerControlTypeId.0 {
+        "spinner"
+    } else if id == UIA_TabControlTypeId.0 {
+        "tab"
+    } else if id == UIA_TabItemControlTypeId.0 {
+        "tab item"
+    } else if id == UIA_TextControlTypeId.0 {
+        "text"
+    } else if id == UIA_ToolBarControlTypeId.0 {
+        "toolbar"
+    } else if id == UIA_ToolTipControlTypeId.0 {
+        "tooltip"
+    } else if id == UIA_TreeControlTypeId.0 {
+        "tree"
+    } else if id == UIA_TreeItemControlTypeId.0 {
+        "tree item"
+    } else if id == UIA_CustomControlTypeId.0 {
+        "custom"
+    } else if id == UIA_GroupControlTypeId.0 {
+        "group"
+    } else if id == UIA_ThumbControlTypeId.0 {
+        "thumb"
+    } else if id == UIA_DataGridControlTypeId.0 {
+        "data grid"
+    } else if id == UIA_DataItemControlTypeId.0 {
+        "data item"
+    } else if id == UIA_DocumentControlTypeId.0 {
+        "document"
+    } else if id == UIA_SplitButtonControlTypeId.0 {
+        "split button"
+    } else if id == UIA_WindowControlTypeId.0 {
+        "window"
+    } else if id == UIA_PaneControlTypeId.0 {
+        "pane"
+    } else if id == UIA_HeaderControlTypeId.0 {
+        "header"
+    } else if id == UIA_HeaderItemControlTypeId.0 {
+        "header item"
+    } else {
+        "element"
+    }
+}
+
+fn bstr(value: windows::core::Result<windows::core::BSTR>) -> String {
+    value.map(|v| v.to_string()).unwrap_or_default()
+}
+
+fn pattern_cached<T: Interface>(
+    el: &IUIAutomationElement,
+    id: windows::Win32::UI::Accessibility::UIA_PATTERN_ID,
+) -> Option<T> {
+    unsafe { el.GetCachedPatternAs::<T>(id).ok() }
+}
+
+fn pattern<T: Interface>(el: &IUIAutomationElement, id: windows::Win32::UI::Accessibility::UIA_PATTERN_ID) -> Option<T> {
+    unsafe {
+        el.GetCachedPatternAs::<T>(id)
+            .ok()
+            .or_else(|| el.GetCurrentPatternAs::<T>(id).ok())
+    }
+}
+
+impl Uia {
+    pub fn new() -> Result<Self, String> {
+        let automation: IUIAutomation = unsafe {
+            CoCreateInstance(
+                &CLSID_CUIAUTOMATION,
+                None::<&windows::core::IUnknown>,
+                CLSCTX_INPROC_SERVER,
+            )
+            .map_err(|e| format!("CoCreateInstance(CUIAutomation) failed: {e}"))?
+        };
+        let walker = unsafe { automation.ControlViewWalker() }
+            .map_err(|e| format!("IUIAutomation::ControlViewWalker failed: {e}"))?;
+        let cache = unsafe { automation.CreateCacheRequest() }
+            .map_err(|e| format!("IUIAutomation::CreateCacheRequest failed: {e}"))?;
+        unsafe {
+            for property in [
+                UIA_ControlTypePropertyId,
+                UIA_NamePropertyId,
+                UIA_AutomationIdPropertyId,
+                UIA_HelpTextPropertyId,
+                UIA_ItemStatusPropertyId,
+                UIA_BoundingRectanglePropertyId,
+                UIA_IsOffscreenPropertyId,
+                UIA_IsEnabledPropertyId,
+                UIA_IsPasswordPropertyId,
+            ] {
+                let _ = cache.AddProperty(property);
+            }
+            for pattern in [
+                UIA_ValuePatternId,
+                UIA_RangeValuePatternId,
+                UIA_SelectionItemPatternId,
+                UIA_ExpandCollapsePatternId,
+                UIA_TogglePatternId,
+                UIA_ScrollPatternId,
+                UIA_ScrollItemPatternId,
+                UIA_InvokePatternId,
+                UIA_LegacyIAccessiblePatternId,
+                UIA_TextPatternId,
+            ] {
+                let _ = cache.AddPattern(pattern);
+            }
+            let _ = cache.SetTreeScope(TreeScope_Subtree);
+            let _ = cache.SetAutomationElementMode(AutomationElementMode_Full);
+        }
+        Ok(Self { automation, walker, cache, snapshots: HashMap::new() })
+    }
+
+    pub fn element_from_handle(&self, hwnd: HWND) -> Result<IUIAutomationElement, String> {
+        unsafe { self.automation.ElementFromHandleBuildCache(hwnd, &self.cache) }
+            .map_err(|e| format!("UI Automation could not attach to the window: {e}"))
+    }
+
+    /// Build the accessibility snapshot for a window.
+    pub fn snapshot(
+        &mut self,
+        window_id: i64,
+        hwnd: HWND,
+        include_text: bool,
+        walk_budget: std::time::Duration,
+    ) -> Result<Snapshot, String> {
+        let root = self.element_from_handle(hwnd)?;
+        let mut nodes = Vec::new();
+        let mut elements = Vec::new();
+        let mut budget = MAX_NODES;
+        let mut deadline = Some(std::time::Instant::now() + walk_budget);
+        self.walk(&root, 0, &mut nodes, &mut elements, &mut budget, include_text, &mut deadline);
+        let truncated = deadline.is_none() || budget == 0;
+
+        let mut text = String::new();
+        if let Some(first) = nodes.first() {
+            let title = if first.name.is_empty() { String::new() } else { first.name.clone() };
+            text.push_str(&format!("Window: \"{title}\""));
+            text.push('\n');
+        }
+        for node in &nodes {
+            render_node(&mut text, node);
+        }
+        if truncated {
+            text.push_str("(truncated: the accessibility tree exceeded the helper's traversal limit)\n");
+        }
+
+        let focused_element = self.focused_label(&root);
+        let (selected_text, selected_elements, document_text) = if include_text {
+            (
+                self.selected_text(&root),
+                self.selected_elements(&nodes),
+                self.document_text(&elements),
+            )
+        } else {
+            (None, None, None)
+        };
+
+        if let Some(focused) = &focused_element {
+            text.push_str(&format!("The focused UI element is {focused}\n"));
+        }
+        if let Some(document) = &document_text {
+            text.push_str("Document text: ```\n");
+            text.push_str(document);
+            text.push_str("\n```\n");
+        }
+        if let Some(selected) = &selected_text {
+            text.push_str("Selected text: ```\n");
+            text.push_str(selected);
+            text.push_str("\n```\n");
+        }
+
+        self.snapshots.insert(window_id, (nodes.clone(), elements.clone()));
+
+        Ok(Snapshot {
+            tree: text,
+            nodes,
+            focused_element,
+            selected_text,
+            selected_elements,
+            document_text,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        &self,
+        element: &IUIAutomationElement,
+        depth: usize,
+        nodes: &mut Vec<Node>,
+        elements: &mut Vec<IUIAutomationElement>,
+        budget: &mut usize,
+        include_text: bool,
+        deadline: &mut Option<std::time::Instant>,
+    ) {
+        if *budget == 0 || depth > MAX_DEPTH || deadline.is_none() {
+            return;
+        }
+        if let Some(limit) = *deadline {
+            if std::time::Instant::now() >= limit {
+                *deadline = None;
+                return;
+            }
+        }
+        *budget -= 1;
+        let node = self.describe_node(element, depth, nodes.len(), include_text);
+        nodes.push(node);
+        elements.push(element.clone());
+
+        let children = self.children(element);
+        if children.is_empty() {
+            return;
+        }
+        let allowed = children.len().min(*budget);
+        for child in children.iter().take(allowed) {
+            if deadline.is_none() {
+                break;
+            }
+            self.walk(child, depth + 1, nodes, elements, budget, include_text, deadline);
+        }
+        if allowed < children.len() {
+            let omitted = children.len() - allowed;
+            nodes.push(Node {
+                index: usize::MAX,
+                depth: depth + 1,
+                role: format!("(truncated: , omitted {omitted} children)"),
+                ..Default::default()
+            });
+        }
+    }
+
+    fn children(&self, element: &IUIAutomationElement) -> Vec<IUIAutomationElement> {
+        let mut out = Vec::new();
+        let mut current =
+            unsafe { self.walker.GetFirstChildElementBuildCache(element, &self.cache) }.ok();
+        while let Some(child) = current {
+            out.push(child.clone());
+            if out.len() >= MAX_NODES {
+                break;
+            }
+            current = unsafe { self.walker.GetNextSiblingElementBuildCache(&child, &self.cache) }.ok();
+        }
+        out
+    }
+
+    fn describe_node(
+        &self,
+        element: &IUIAutomationElement,
+        depth: usize,
+        index: usize,
+        include_text: bool,
+    ) -> Node {
+        let control_type = unsafe { element.CachedControlType() }
+            .map(|v| v.0)
+            .unwrap_or(0);
+        let role = role_for(control_type).to_string();
+        let name = bstr(unsafe { element.CachedName() });
+        let automation_id = bstr(unsafe { element.CachedAutomationId() });
+        let mut description = bstr(unsafe { element.CachedHelpText() });
+        if description.is_empty() {
+            description = bstr(unsafe { element.CachedItemStatus() });
+        }
+        let rect = unsafe { element.CachedBoundingRectangle() }.unwrap_or_default();
+        let offscreen = unsafe { element.CachedIsOffscreen() }
+            .map(|v| v.as_bool())
+            .unwrap_or(false);
+        let enabled = unsafe { element.CachedIsEnabled() }
+            .map(|v| v.as_bool())
+            .unwrap_or(true);
+        let password = unsafe { element.CachedIsPassword() }
+            .map(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let mut states = Vec::new();
+        let mut value = String::new();
+        let mut actions = Vec::new();
+
+        if !enabled {
+            states.push("disabled".to_string());
+        }
+
+        if let Some(pattern) = pattern_cached::<IUIAutomationSelectionItemPattern>(element, UIA_SelectionItemPatternId) {
+            let selected = unsafe { pattern.CurrentIsSelected() }
+                .map(|v| v.as_bool())
+                .unwrap_or(false);
+            states.push(if selected { "selected" } else { "selectable" }.to_string());
+        }
+
+        if let Some(pattern) = pattern_cached::<IUIAutomationExpandCollapsePattern>(element, UIA_ExpandCollapsePatternId) {
+            if let Ok(state) = unsafe { pattern.CurrentExpandCollapseState() } {
+                if state == ExpandCollapseState_Expanded {
+                    states.push("expanded".to_string());
+                    actions.push("Collapse".to_string());
+                } else if state == ExpandCollapseState_Collapsed {
+                    states.push("collapsed".to_string());
+                    actions.push("Expand".to_string());
+                } else {
+                    states.push("partially expanded".to_string());
+                }
+            }
+        }
+
+        if let Some(pattern) = pattern_cached::<IUIAutomationValuePattern>(element, UIA_ValuePatternId) {
+            let readonly = unsafe { pattern.CurrentIsReadOnly() }
+                .map(|v| v.as_bool())
+                .unwrap_or(true);
+            if !readonly {
+                states.push("settable, string".to_string());
+            }
+            if !password {
+                value = bstr(unsafe { pattern.CurrentValue() });
+            } else if !name.is_empty() {
+                value = "••••••".to_string();
+            }
+        } else if let Some(pattern) = pattern_cached::<IUIAutomationRangeValuePattern>(element, UIA_RangeValuePatternId) {
+            let readonly = unsafe { pattern.CurrentIsReadOnly() }
+                .map(|v| v.as_bool())
+                .unwrap_or(true);
+            if !readonly {
+                states.push("settable, float".to_string());
+            }
+            if let Ok(v) = unsafe { pattern.CurrentValue() } {
+                value = format!("{v}");
+            }
+        }
+
+        if let Some(pattern) = pattern_cached::<IUIAutomationTogglePattern>(element, UIA_TogglePatternId) {
+            if let Ok(state) = unsafe { pattern.CurrentToggleState() } {
+                let label = if state == ToggleState_On {
+                    "on"
+                } else if state == ToggleState_Off {
+                    "off"
+                } else if state == ToggleState_Indeterminate {
+                    "indeterminate"
+                } else {
+                    ""
+                };
+                if !label.is_empty() {
+                    states.push(label.to_string());
+                }
+            }
+        }
+
+        if let Some(pattern) = pattern_cached::<IUIAutomationScrollPattern>(element, UIA_ScrollPatternId) {
+            let vertical = unsafe { pattern.CurrentVerticallyScrollable() }
+                .map(|v| v.as_bool())
+                .unwrap_or(false);
+            let horizontal = unsafe { pattern.CurrentHorizontallyScrollable() }
+                .map(|v| v.as_bool())
+                .unwrap_or(false);
+            if vertical {
+                actions.push("Scroll Up".to_string());
+                actions.push("Scroll Down".to_string());
+            }
+            if horizontal {
+                actions.push("Scroll Left".to_string());
+                actions.push("Scroll Right".to_string());
+            }
+        }
+
+        if pattern_cached::<IUIAutomationLegacyIAccessiblePattern>(element, UIA_LegacyIAccessiblePatternId).is_some()
+            || pattern_cached::<IUIAutomationInvokePattern>(element, UIA_InvokePatternId).is_some()
+        {
+            actions.push("Raise".to_string());
+        }
+
+        let _ = include_text;
+
+        Node {
+            index,
+            depth,
+            role,
+            name,
+            automation_id,
+            value,
+            description,
+            states,
+            actions,
+            rect,
+            offscreen,
+        }
+    }
+
+    fn focused_label(&self, _root: &IUIAutomationElement) -> Option<String> {
+        let focused = unsafe { self.automation.GetFocusedElementBuildCache(&self.cache) }.ok()?;
+        let control_type = unsafe { focused.CachedControlType() }.map(|v| v.0).unwrap_or(0);
+        let name = bstr(unsafe { focused.CachedName() });
+        let role = role_for(control_type);
+        let label = if name.is_empty() {
+            role.to_string()
+        } else {
+            format!("{role} \"{name}\"")
+        };
+        Some(label)
+    }
+
+    fn selected_text(&self, root: &IUIAutomationElement) -> Option<String> {
+        let mut candidates = vec![root.clone()];
+        if let Ok(focused) = unsafe { self.automation.GetFocusedElement() } {
+            candidates.insert(0, focused);
+        }
+        for element in candidates {
+            if let Some(text_pattern) = pattern::<IUIAutomationTextPattern>(&element, UIA_TextPatternId) {
+                if let Ok(array) = unsafe { text_pattern.GetSelection() } {
+                    if let Some(out) = text_from_ranges(&array) {
+                        return Some(out);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn selected_elements(&self, nodes: &[Node]) -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        for node in nodes {
+            if node.states.iter().any(|s| s == "selected") {
+                out.push(format!("{} \"{}\"", node.role, node.name));
+            }
+        }
+        if out.is_empty() {
+            None
+        } else {
+            Some(out)
+        }
+    }
+
+    fn document_text(&self, elements: &[IUIAutomationElement]) -> Option<String> {
+        let mut edit_text: Option<String> = None;
+        for element in elements {
+            let control_type = unsafe { element.CachedControlType() }
+                .map(|v| v.0)
+                .unwrap_or(0);
+            if control_type != UIA_DocumentControlTypeId.0 && control_type != UIA_EditControlTypeId.0 {
+                continue;
+            }
+            let Some(text_pattern) = pattern_cached::<IUIAutomationTextPattern>(element, UIA_TextPatternId) else {
+                continue;
+            };
+            let Ok(range) = (unsafe { text_pattern.DocumentRange() }) else { continue };
+            let Ok(text) = (unsafe { range.GetText(MAX_TEXT as i32) }) else { continue };
+            let value = text.to_string();
+            if value.trim().is_empty() {
+                continue;
+            }
+            if control_type == UIA_DocumentControlTypeId.0 {
+                return Some(value);
+            }
+            edit_text.get_or_insert(value);
+        }
+        edit_text
+    }
+
+    pub fn cached_element(&self, window_id: i64, index: usize) -> Result<IUIAutomationElement, String> {
+        let (_, elements) = self
+            .snapshots
+            .get(&window_id)
+            .ok_or_else(|| "no accessibility snapshot is available for this window; call get_window_state first".to_string())?;
+        elements
+            .get(index)
+            .cloned()
+            .ok_or_else(|| format!("element_index {index} is not part of the current snapshot"))
+    }
+
+    pub fn cached_node(&self, window_id: i64, index: usize) -> Result<Node, String> {
+        let (nodes, _) = self
+            .snapshots
+            .get(&window_id)
+            .ok_or_else(|| "no accessibility snapshot is available for this window; call get_window_state first".to_string())?;
+        nodes
+            .get(index)
+            .cloned()
+            .ok_or_else(|| format!("element_index {index} is not part of the current snapshot"))
+    }
+
+    /// Raise / scroll / expand / collapse through native UIA patterns.
+    pub fn secondary_action(&self, window_id: i64, index: usize, action: &str) -> Result<(), String> {
+        let element = self.cached_element(window_id, index)?;
+        let normalized = action.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "raise" => {
+                if let Some(legacy) = pattern::<IUIAutomationLegacyIAccessiblePattern>(&element, UIA_LegacyIAccessiblePatternId) {
+                    unsafe { legacy.DoDefaultAction() }
+                        .map_err(|e| format!("the element does not support the default action: {e}"))?;
+                    return Ok(());
+                }
+                if let Some(invoke) = pattern::<IUIAutomationInvokePattern>(&element, UIA_InvokePatternId) {
+                    unsafe { invoke.Invoke() }
+                        .map_err(|e| format!("invoking the element failed: {e}"))?;
+                    return Ok(());
+                }
+                Err("the element does not support Raise".to_string())
+            }
+            "scroll up" | "scroll down" | "scroll left" | "scroll right" => {
+                let scroll = pattern_cached::<IUIAutomationScrollPattern>(&element, UIA_ScrollPatternId)
+                    .ok_or_else(|| "element no longer exposes ScrollPattern".to_string())?;
+                let (horizontal, vertical) = match normalized.as_str() {
+                    "scroll up" => (ScrollAmount_NoAmount, ScrollAmount_SmallIncrement),
+                    "scroll down" => (ScrollAmount_NoAmount, ScrollAmount_LargeIncrement),
+                    "scroll left" => (ScrollAmount_SmallIncrement, ScrollAmount_NoAmount),
+                    _ => (ScrollAmount_LargeIncrement, ScrollAmount_NoAmount),
+                };
+                unsafe { scroll.Scroll(horizontal, vertical) }
+                    .map_err(|e| format!("requesting the scroll failed: {e}"))?;
+                Ok(())
+            }
+            "expand" => {
+                let pattern = pattern_cached::<IUIAutomationExpandCollapsePattern>(&element, UIA_ExpandCollapsePatternId)
+                    .ok_or_else(|| "element no longer exposes ExpandCollapsePattern".to_string())?;
+                unsafe { pattern.Expand() }.map_err(|e| format!("expanding the element failed: {e}"))
+            }
+            "collapse" => {
+                let pattern = pattern_cached::<IUIAutomationExpandCollapsePattern>(&element, UIA_ExpandCollapsePatternId)
+                    .ok_or_else(|| "element no longer exposes ExpandCollapsePattern".to_string())?;
+                unsafe { pattern.Collapse() }.map_err(|e| format!("collapsing the element failed: {e}"))
+            }
+            _ => Err(format!(
+                "unsupported secondary action: {action}; expected Raise, Scroll Up, Scroll Down, Scroll Left, Scroll Right, Expand, or Collapse"
+            )),
+        }
+    }
+
+    pub fn set_value(&self, window_id: i64, index: usize, value: &str) -> Result<(), String> {
+        let element = self.cached_element(window_id, index)?;
+        if let Some(pattern) = pattern_cached::<IUIAutomationValuePattern>(&element, UIA_ValuePatternId) {
+            let readonly = unsafe { pattern.CurrentIsReadOnly() }
+                .map(|v| v.as_bool())
+                .unwrap_or(true);
+            if readonly {
+                return Err("the element is read-only".to_string());
+            }
+            return unsafe { pattern.SetValue(&windows::core::BSTR::from(value)) }
+                .map_err(|e| format!("setting the element value failed: {e}"));
+        }
+        if let Some(pattern) = pattern_cached::<IUIAutomationRangeValuePattern>(&element, UIA_RangeValuePatternId) {
+            let parsed: f64 = value
+                .trim()
+                .parse()
+                .map_err(|_| "the element requires a numeric value".to_string())?;
+            return unsafe { pattern.SetValue(parsed) }
+                .map_err(|e| format!("setting the element value failed: {e}"));
+        }
+        Err("the element does not support set_value; click it and type instead".to_string())
+    }
+
+    /// Scroll an element into view (used before synthetic clicks).
+    pub fn scroll_into_view(&self, window_id: i64, index: usize) -> bool {
+        let Ok(element) = self.cached_element(window_id, index) else { return false };
+        let Some(pattern) = pattern::<IUIAutomationScrollItemPattern>(&element, UIA_ScrollItemPatternId) else {
+            return false;
+        };
+        unsafe { pattern.ScrollIntoView() }.is_ok()
+    }
+}
+
+fn text_from_ranges(array: &IUIAutomationTextRangeArray) -> Option<String> {
+    let length = unsafe { array.Length() }.ok()?;
+    if length <= 0 {
+        return None;
+    }
+    let mut out = String::new();
+    for i in 0..length {
+        if let Ok(range) = unsafe { array.GetElement(i) } {
+            if let Ok(text) = unsafe { range.GetText(MAX_TEXT as i32) } {
+                out.push_str(&text.to_string());
+            }
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn render_node(out: &mut String, node: &Node) {
+    let indent = "  ".repeat(node.depth.min(MAX_DEPTH));
+    if node.index == usize::MAX {
+        out.push_str(&format!("{indent}{}\n", node.role));
+        return;
+    }
+    out.push_str(&indent);
+    out.push_str("- ");
+    out.push_str(&node.role);
+    if !node.name.is_empty() {
+        out.push_str(&format!(" \"{}\"", escape(&node.name)));
+    }
+    let mut states = node.states.clone();
+    if node.offscreen {
+        states.push("offscreen".to_string());
+    }
+    if !states.is_empty() {
+        out.push_str(&format!(" ({})", states.join(", ")));
+    }
+    out.push_str(&format!(" [ID: {}]", node.index));
+    if !node.automation_id.is_empty() {
+        out.push_str(&format!(", AutomationId: {}", escape(&node.automation_id)));
+    }
+    out.push('\n');
+    if !node.description.is_empty() {
+        out.push_str(&format!("{indent}  Description: {}\n", escape(&node.description)));
+    }
+    if !node.value.is_empty() && node.value != node.name {
+        out.push_str(&format!("{indent}  Value: {}\n", escape(&node.value)));
+    }
+    if !node.actions.is_empty() {
+        out.push_str(&format!("{indent}  Secondary Actions: {}\n", node.actions.join(", ")));
+    }
+}
+
+fn escape(value: &str) -> String {
+    value.replace('\r', " ").replace('\n', "\\n")
+}
