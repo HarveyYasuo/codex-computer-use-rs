@@ -104,6 +104,75 @@ which the client maps to:
 `SKY_ENABLE_AUDIO=1` exposes the audio methods. `--help` and `--version` are
 available for manual use.
 
+## Use from OpenCode (MCP)
+
+The same binary doubles as a Model Context Protocol stdio server:
+
+```powershell
+target\release\codex-computer-use-rs.exe --mcp
+```
+
+Register it globally so every OpenCode project can drive the desktop:
+
+```jsonc title="~/.config/opencode/opencode.json"
+{
+  "mcp": {
+    "servers": {
+      "computer-use": {
+        "type": "local",
+        "command": [
+          "C:\\path\\to\\codex-computer-use-rs.exe",
+          "--mcp"
+        ],
+        // Keep screenshots as native image blocks instead of Code Mode values.
+        "codemode": false,
+        "environment": {
+          "SKY_ENABLE_AUDIO": "1"
+        }
+      }
+    }
+  }
+}
+```
+
+Or with the CLI:
+
+```powershell
+opencode mcp add computer-use --global -- C:\path\to\codex-computer-use-rs.exe --mcp
+opencode mcp list
+```
+
+OpenCode exposes the tools as `computer_use_<tool>`. The server also publishes
+instructions that OpenCode adds to the system prompt, so the model knows to list
+windows, read state, act, and verify.
+
+| Tool | Purpose |
+| --- | --- |
+| `computer_use_list_windows` | Enumerate targetable windows with HWNDs |
+| `computer_use_get_window_state` | Screenshot (image block) + accessibility tree |
+| `computer_use_activate_window` | Restore/raise a window |
+| `computer_use_click` | Click by `element_index` or screenshot coordinates |
+| `computer_use_type_text` | Type text (clipboard paste with fallback) |
+| `computer_use_press_key` | Key chords (`Control_L+a`, `Return`, …) |
+| `computer_use_scroll` / `computer_use_drag` | Pointer gestures |
+| `computer_use_set_value` | Set a UIA value directly |
+| `computer_use_perform_secondary_action` | Raise / scroll / expand / collapse |
+| `computer_use_launch_app` | Launch an app and return its window |
+| `computer_use_desktop_screenshot` | Full virtual desktop image |
+| `computer_use_desktop_click` / `_type_text` / `_press_key` / `_scroll` / `_drag` | Whole-screen input |
+| `computer_use_record_audio` | WASAPI loopback recording (WAV path) |
+
+Notes:
+
+- Tool calls are the user's consent: the MCP layer auto-approves the single
+  approval prompt the helper raises for `launch_app` and computer audio.
+- `codemode: false` is recommended so OpenCode passes screenshots to the model
+  as native image content blocks rather than through the Code Mode sandbox.
+- Use `permissions` with `effect: "deny"` and a pattern such as
+  `computer_use_desktop_*` to hide whole-screen tools from an agent.
+- The physical Escape key still interrupts (the MCP process exits with 130 and
+  OpenCode reconnects on the next tool call).
+
 ## Architecture
 
 | Module | Responsibility |
@@ -115,6 +184,7 @@ available for manual use.
 | `input.rs` | `SetCursorPos` + `SendInput` mouse/keyboard, key-chord parser, verified clipboard paste |
 | `audio.rs` | WASAPI loopback capture resampled to 24 kHz stereo 16-bit WAV |
 | `interrupt.rs` | low-level keyboard hook for the physical Escape interrupt |
+| `mcp.rs` | MCP stdio server (`--mcp`): tool schemas, image content blocks, auto-approval |
 
 ### Fidelity notes
 

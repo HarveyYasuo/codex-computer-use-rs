@@ -10,6 +10,7 @@ mod capture;
 mod input;
 mod interrupt;
 mod keys;
+mod mcp;
 mod protocol;
 mod sys;
 mod uia;
@@ -34,13 +35,26 @@ struct Shot {
     height: i32,
 }
 
-struct App {
+pub(crate) struct App {
     uia: Option<uia::Uia>,
     recorder: Option<audio::Recorder>,
     shots: std::collections::HashMap<i64, Shot>,
     drag: Option<(String, input::MouseButton)>,
     desktop_origin: (i32, i32),
     should_exit: bool,
+}
+
+impl App {
+    pub(crate) fn new() -> Self {
+        Self {
+            uia: None,
+            recorder: None,
+            shots: std::collections::HashMap::new(),
+            drag: None,
+            desktop_origin: (0, 0),
+            should_exit: false,
+        }
+    }
 }
 
 fn main() {
@@ -71,14 +85,15 @@ fn main() {
     }
     interrupt::install();
 
-    let mut app = App {
-        uia: None,
-        recorder: None,
-        shots: std::collections::HashMap::new(),
-        drag: None,
-        desktop_origin: (0, 0),
-        should_exit: false,
-    };
+    if args.mcp {
+        if let Err(error) = mcp::serve() {
+            eprintln!("computer-use MCP server failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let mut app = App::new();
 
     let stdin = std::io::stdin();
     let mut reader = BufReader::new(stdin.lock());
@@ -165,6 +180,7 @@ fn print_usage() {
            --parent-pid <pid>       exit when the parent process exits\n\
            --previous-notify <cmd>  accepted for wire compatibility\n\
            --system-cursor-manager  accepted for wire compatibility\n\
+           --mcp                    run as a Model Context Protocol stdio server\n\
            -h, --help               print this help\n\
            -V, --version            print the version\n\
          \n\
@@ -197,7 +213,7 @@ fn request_budget(meta: &Option<Value>) -> Option<u64> {
 
 /// A dispatch failure: either a plain error or an approval prompt the client
 /// must resolve before the request can proceed.
-enum DispatchError {
+pub(crate) enum DispatchError {
     Message(String),
     Approval(Value),
 }
@@ -215,7 +231,7 @@ fn approved_apps(meta: &Option<Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn dispatch(
+pub(crate) fn dispatch(
     app: &mut App,
     method: &str,
     params: &Value,

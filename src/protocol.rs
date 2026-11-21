@@ -109,6 +109,7 @@ pub struct Args {
     pub previous_notify: Option<String>,
     pub help: bool,
     pub version: bool,
+    pub mcp: bool,
 }
 
 pub fn parse_args() -> Args {
@@ -125,6 +126,7 @@ pub fn parse_args() -> Args {
             "--previous-notify" => args.previous_notify = it.next(),
             "-h" | "--help" => args.help = true,
             "-V" | "--version" => args.version = true,
+            "--mcp" => args.mcp = true,
             _ => {}
         }
     }
