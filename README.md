@@ -124,7 +124,14 @@ Environment:
 | Variable | Effect |
 | --- | --- |
 | `CUA_NO_OVERLAY=1` | Disable the pill and cursor ring entirely |
-| `CUA_OVERLAY_DEBUG=1` | Log overlay start/first-frame diagnostics to stderr |
+| `CUA_OVERLAY_TITLE` | Pill title (default `Codex is using your computer`) |
+| `CUA_OVERLAY_HINT` | Secondary text (default `Esc to cancel`) |
+| `CUA_OVERLAY_HOLD_MS` | How long the pill stays after the last activity (default `20000`) |
+| `CUA_OVERLAY_CAPTURE=1` | Keep the overlay visible in captures (troubleshooting only) |
+| `CUA_OVERLAY_DEBUG=1` | Log overlay start/show/hide diagnostics to stderr |
+
+When used from OpenCode, set `CUA_OVERLAY_TITLE` so the pill names the client
+that is actually driving the desktop.
 
 ## Use from OpenCode (MCP)
 
@@ -149,7 +156,8 @@ Register it globally so every OpenCode project can drive the desktop:
         // Keep screenshots as native image blocks instead of Code Mode values.
         "codemode": false,
         "environment": {
-          "SKY_ENABLE_AUDIO": "1"
+          "SKY_ENABLE_AUDIO": "1",
+          "CUA_OVERLAY_TITLE": "OpenCode is using your computer"
         }
       }
     }
@@ -233,7 +241,9 @@ Notes:
   are screenshot-relative and offset by the virtual-screen origin.
 - **Overlay** recreates the status pill and synthetic-cursor halo with
   Direct2D/DirectWrite on layered, click-through, no-activate windows, and
-  excludes them from captures.
+  excludes them from captures. The pill stays up for 20 s after the last
+  activity (and at least 1.5 s per appearance) so consecutive tool calls do not
+  make it blink.
 - **Audio** enumerates the default render endpoint, initializes WASAPI loopback
   in shared mode, converts the mix format to 16-bit and resamples to 24 kHz
   stereo, writing `codex-computer-use-audio-<pid>-<ts>.wav` in the temp directory.

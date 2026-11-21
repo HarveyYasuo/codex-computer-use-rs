@@ -84,7 +84,7 @@ fn main() {
     if let Some(parent) = args.parent_pid {
         watch_parent(parent);
     }
-    interrupt::install();
+    interrupt::install(args.mcp);
     overlay::start();
 
     if args.mcp {
@@ -240,6 +240,12 @@ pub(crate) fn dispatch(
     meta: &Option<Value>,
     budget_ms: Option<u64>,
 ) -> Result<Value, DispatchError> {
+    if crate::interrupt::take_interrupt() {
+        return Err(DispatchError::Message(
+            "Computer Use was stopped by the user with the physical Escape key. Stop your work, do not call further Computer Use tools in this turn, and send a final message noting that the user stopped Computer Use."
+                .to_string(),
+        ));
+    }
     crate::overlay::touch();
     let result = dispatch_inner(app, method, params, meta, budget_ms);
     crate::overlay::touch();

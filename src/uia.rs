@@ -307,6 +307,10 @@ impl Uia {
         if *budget == 0 || depth > MAX_DEPTH || deadline.is_none() {
             return;
         }
+        if crate::interrupt::requested() {
+            *deadline = None;
+            return;
+        }
         if let Some(limit) = *deadline {
             if std::time::Instant::now() >= limit {
                 *deadline = None;

@@ -51,7 +51,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-const HOLD: Duration = Duration::from_millis(1100);
+const DEFAULT_HOLD_MS: u64 = 20_000;
+const MIN_VISIBLE: Duration = Duration::from_millis(1500);
 const FADE_IN: f32 = 0.18;
 const FADE_OUT: f32 = 0.30;
 const GLOW: f32 = 10.0;
@@ -73,7 +74,14 @@ fn now_ms() -> u64 {
 
 /// Mark computer-use activity so the overlay appears (or stays) visible.
 pub fn touch() {
-    LAST_ACTIVITY_MS.store(now_ms(), Ordering::Relaxed);
+    let now = now_ms();
+    let previous = LAST_ACTIVITY_MS.swap(now, Ordering::Relaxed);
+    if debug() && now.saturating_sub(previous) > 500 {
+        eprintln!(
+            "overlay: activity at {now}ms (gap {}ms)",
+            now.saturating_sub(previous)
+        );
+    }
 }
 
 /// Play the click ripple on the cursor halo.
@@ -105,6 +113,14 @@ pub fn start() {
         .ok();
 }
 
+fn hold_duration() -> u64 {
+    std::env::var("CUA_OVERLAY_HOLD_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_HOLD_MS)
+        .clamp(600, 300_000)
+}
+
 fn run() -> Result<(), String> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -125,6 +141,8 @@ fn run() -> Result<(), String> {
 
     let mut alpha = 0.0f32;
     let mut visible = false;
+    let mut shown_at: Option<Instant> = None;
+    let hold = Duration::from_millis(hold_duration());
     let mut last_tick = Instant::now();
     let mut last_pulse = 0u64;
     let mut logged_frame = false;
@@ -143,13 +161,24 @@ fn run() -> Result<(), String> {
         last_tick = now;
 
         let elapsed = now_ms();
-        let active = elapsed.saturating_sub(LAST_ACTIVITY_MS.load(Ordering::Relaxed))
-            < HOLD.as_millis() as u64;
-        let target = if active { 1.0 } else { 0.0 };
+        let alpha_before = alpha;
+        let idle = elapsed.saturating_sub(LAST_ACTIVITY_MS.load(Ordering::Relaxed));
+        let active = idle < hold.as_millis() as u64;
+        let mut target = if active { 1.0 } else { 0.0 };
+        // Never flash for a single fast call: stay up for a minimum duration.
+        if target == 0.0 {
+            if let Some(start) = shown_at {
+                if now.duration_since(start) < MIN_VISIBLE {
+                    target = 1.0;
+                }
+            }
+        }
         let rate = if target > alpha { 1.0 / FADE_IN } else { 1.0 / FADE_OUT };
-        alpha = (alpha + (target - alpha).signum() * dt * rate).clamp(0.0, 1.0);
-        if (target - alpha).abs() < 0.02 {
-            alpha = target;
+        let step = (dt * rate).max(0.0);
+        if alpha < target {
+            alpha = (alpha + step).min(target);
+        } else if alpha > target {
+            alpha = (alpha - step).max(target);
         }
 
         if alpha <= 0.001 {
@@ -157,6 +186,10 @@ fn run() -> Result<(), String> {
                 pill.hide();
                 halo.hide();
                 visible = false;
+                shown_at = None;
+                if debug() {
+                    eprintln!("overlay: hidden at {elapsed}ms (idle {idle}ms)");
+                }
             }
             std::thread::sleep(Duration::from_millis(50));
             continue;
@@ -166,6 +199,13 @@ fn run() -> Result<(), String> {
             pill.show();
             halo.show();
             visible = true;
+            shown_at = Some(now);
+            if debug() {
+                eprintln!(
+                    "overlay: shown at {elapsed}ms (idle {idle}ms) target={target} before={alpha_before:.6} after={alpha:.6} thread={:?}",
+                    std::thread::current().id()
+                );
+            }
         }
 
         let pulse_at = PULSE_MS.load(Ordering::Relaxed);
@@ -336,11 +376,14 @@ impl Layer {
 
         // Keep the overlay out of screenshots the model receives, matching the
         // shipped helper's "exclude display overlay from capture" behaviour.
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowDisplayAffinity(
-                hwnd,
-                windows::Win32::UI::WindowsAndMessaging::WDA_EXCLUDEFROMCAPTURE,
-            );
+        // CUA_OVERLAY_CAPTURE=1 keeps it visible in captures for troubleshooting.
+        if std::env::var("CUA_OVERLAY_CAPTURE").as_deref() != Ok("1") {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowDisplayAffinity(
+                    hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::WDA_EXCLUDEFROMCAPTURE,
+                );
+            }
         }
 
         Ok(Self {
@@ -354,15 +397,6 @@ impl Layer {
             bits: bits as *mut u8,
             shown: false,
         })
-    }
-
-    fn clear(&self) {
-        unsafe {
-            self.target.BeginDraw();
-            self.target.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
-            let _ = self.target.EndDraw(None, None);
-        }
-        self.copy_pixels();
     }
 
     fn draw(&self, paint: impl FnOnce(&ID2D1RenderTarget)) {
@@ -477,7 +511,6 @@ impl Layer {
 
     fn hide(&mut self) {
         if self.shown {
-            self.clear();
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
@@ -546,8 +579,14 @@ impl Gfx {
             let _ = unsafe { format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP) };
         }
 
-        let title_text: Vec<u16> = "Codex is using your computer".encode_utf16().collect();
-        let hint_text: Vec<u16> = "Esc to cancel".encode_utf16().collect();
+        let title_text: Vec<u16> = std::env::var("CUA_OVERLAY_TITLE")
+            .unwrap_or_else(|_| "Codex is using your computer".to_string())
+            .encode_utf16()
+            .collect();
+        let hint_text: Vec<u16> = std::env::var("CUA_OVERLAY_HINT")
+            .unwrap_or_else(|_| "Esc to cancel".to_string())
+            .encode_utf16()
+            .collect();
         let title_width = measure(&dwrite, &title, &title_text)?;
         let hint_width = measure(&dwrite, &hint, &hint_text)?;
         // padding + dot + gap + title + gap + separator + hint + padding
