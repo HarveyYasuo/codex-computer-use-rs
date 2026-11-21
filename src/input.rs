@@ -138,6 +138,7 @@ pub fn click_at(x: i32, y: i32, button: MouseButton, count: u32) -> Result<(), S
             thread::sleep(Duration::from_millis(60));
         }
     }
+    crate::overlay::pulse();
     Ok(())
 }
 

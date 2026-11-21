@@ -104,6 +104,28 @@ which the client maps to:
 `SKY_ENABLE_AUDIO=1` exposes the audio methods. `--help` and `--version` are
 available for manual use.
 
+### Status overlay
+
+While a request is in flight, the helper shows the same kind of affordance as
+the Codex app:
+
+- a click-through, always-on-top blue pill at the top of the working area with
+  “Codex is using your computer · Esc to cancel”, an animated gradient and a
+  pulsing status dot;
+- a blue ring that follows the cursor, with an expanding ripple on each click.
+
+Both are `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` windows rendered
+with Direct2D/DirectWrite, they fade in/out around each operation, and they are
+excluded from screenshots with `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`
+so the model never sees the overlay in its own captures.
+
+Environment:
+
+| Variable | Effect |
+| --- | --- |
+| `CUA_NO_OVERLAY=1` | Disable the pill and cursor ring entirely |
+| `CUA_OVERLAY_DEBUG=1` | Log overlay start/first-frame diagnostics to stderr |
+
 ## Use from OpenCode (MCP)
 
 The same binary doubles as a Model Context Protocol stdio server:
@@ -209,15 +231,18 @@ Notes:
   scroll down/right as documented; `window2.scroll` takes pixel deltas while
   `desktop_scroll` takes wheel units (`120` = one notch). Desktop coordinates
   are screenshot-relative and offset by the virtual-screen origin.
+- **Overlay** recreates the status pill and synthetic-cursor halo with
+  Direct2D/DirectWrite on layered, click-through, no-activate windows, and
+  excludes them from captures.
 - **Audio** enumerates the default render endpoint, initializes WASAPI loopback
   in shared mode, converts the mix format to 16-bit and resamples to 24 kHz
   stereo, writing `codex-computer-use-audio-<pid>-<ts>.wav` in the temp directory.
 
 ### Intentionally not implemented
 
-- The "Codex is using your computer / Esc to cancel" composition overlay pill and
-  its system-cursor manager child process. `--system-cursor-manager` is accepted
-  and returns immediately.
+- Hiding the system cursor with a `--system-cursor-manager` child process. The
+  flag is accepted and returns immediately; the halo is drawn in addition to the
+  system pointer rather than replacing it.
 - Authenticode signer/publisher verification and browser-URL policy for the app
   catalog; `launch_app` uses `ShellExecuteW` plus approval prompts.
 - Codex `config.toml` / notify-hook rewriting and the cross-turn interrupt marker

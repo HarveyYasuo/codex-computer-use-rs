@@ -11,6 +11,7 @@ mod input;
 mod interrupt;
 mod keys;
 mod mcp;
+mod overlay;
 mod protocol;
 mod sys;
 mod uia;
@@ -84,6 +85,7 @@ fn main() {
         watch_parent(parent);
     }
     interrupt::install();
+    overlay::start();
 
     if args.mcp {
         if let Err(error) = mcp::serve() {
@@ -232,6 +234,19 @@ fn approved_apps(meta: &Option<Value>) -> Option<String> {
 }
 
 pub(crate) fn dispatch(
+    app: &mut App,
+    method: &str,
+    params: &Value,
+    meta: &Option<Value>,
+    budget_ms: Option<u64>,
+) -> Result<Value, DispatchError> {
+    crate::overlay::touch();
+    let result = dispatch_inner(app, method, params, meta, budget_ms);
+    crate::overlay::touch();
+    result
+}
+
+fn dispatch_inner(
     app: &mut App,
     method: &str,
     params: &Value,
