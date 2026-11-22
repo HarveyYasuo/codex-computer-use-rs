@@ -416,9 +416,15 @@ impl Uia {
             description = bstr(unsafe { element.CachedItemStatus() });
         }
         let rect = unsafe { element.CachedBoundingRectangle() }.unwrap_or_default();
+        // Minimized windows report elements at -32000 with no usable bounds.
+        let rect_usable = rect.right > rect.left
+            && rect.bottom > rect.top
+            && rect.left > -30_000
+            && rect.top > -30_000;
         let offscreen = unsafe { element.CachedIsOffscreen() }
             .map(|v| v.as_bool())
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || !rect_usable;
         let enabled = unsafe { element.CachedIsEnabled() }
             .map(|v| v.as_bool())
             .unwrap_or(true);

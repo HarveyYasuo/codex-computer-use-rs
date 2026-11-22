@@ -740,12 +740,12 @@ impl Gfx {
                 let width = pill.right - pill.left;
                 let start = pill.left + (band - 0.5) * width * 0.5;
                 unsafe {
-                    let _ = brush.SetStartPoint(windows_numerics::Vector2 { X: start, Y: baseline });
-                    let _ = brush.SetEndPoint(windows_numerics::Vector2 {
+                    brush.SetStartPoint(windows_numerics::Vector2 { X: start, Y: baseline });
+                    brush.SetEndPoint(windows_numerics::Vector2 {
                         X: start + width,
                         Y: baseline,
                     });
-                    let _ = brush.SetOpacity(alpha);
+                    brush.SetOpacity(alpha);
                 }
                 let rounded = D2D1_ROUNDED_RECT { rect: pill, radiusX: radius, radiusY: radius };
                 unsafe { target.FillRoundedRectangle(&rounded, &brush) };
@@ -884,4 +884,5 @@ fn ellipse(center: Vector2, radius: f32) -> windows::Win32::Graphics::Direct2D::
 fn _escape_is_down() -> bool {
     unsafe { (GetAsyncKeyState(0x1B) as u16 & 0x8000) != 0 }
 }
+
 

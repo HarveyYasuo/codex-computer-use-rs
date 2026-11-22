@@ -23,9 +23,10 @@ Computer Use drives the local Windows desktop. Typical workflow:
 accessibility tree; coordinates are relative to that screenshot (0,0 is its top-left corner). \
 Elements carry a bracketed index such as [42]; pass 42 as element_index. Prefer it over pixel \
 coordinates when the element appears in the tree.
-3. Ask for the cheapest detail that answers your question: detail='screenshot' to look at the \
-screen, detail='tree' to locate an element, detail='both' for a full inspection. The tree omits \
-offscreen and purely structural nodes by default and is deduplicated per window.
+3. If you know what you are looking for, call computer_use_find_elements with a couple of words; \
+it returns only the matching elements with their indices and screen centres. Otherwise ask for \
+detail='screenshot' to look at the screen, detail='tree' to explore, or detail='both'. The tree \
+omits offscreen and purely structural nodes by default and is deduplicated per window.
 4. Act with click, type_text, press_key, scroll, drag, set_value, or \
 perform_secondary_action. Then call get_window_state again to verify the result.
 5. Use activate_window if a window is minimized and cannot be captured. launch_app opens an app \
@@ -247,6 +248,21 @@ fn dispatch_tool(
             let window_id = window_id_arg(args)?;
             call_helper(app, "activate_window", &json!({ "window": { "id": window_id } }))?;
             Ok(vec![text(format!("window {window_id} activated"))])
+        }
+        "find_elements" => {
+            let window_id = window_id_arg(args)?;
+            let query = string_arg(args, "query")?;
+            let limit = args.get("limit").and_then(Value::as_i64).unwrap_or(20);
+            let mut helper = json!({
+                "window": { "id": window_id },
+                "query": query,
+                "limit": limit,
+            });
+            if let Some(roles) = args.get("roles") {
+                helper["roles"] = roles.clone();
+            }
+            let found = call_helper(app, "find_elements", &helper)?;
+            Ok(vec![text(find_text(&found))])
         }
         "click" => {
             let window_id = window_id_arg(args)?;
@@ -580,8 +596,88 @@ fn list_windows_text(windows: &Value) -> String {
     out
 }
 
-fn window_state_text(state: &Value) -> String {
-    let mut out = header_text(state);
+fn find_text(found: &Value) -> String {
+    let window = found.get("window").cloned().unwrap_or_else(|| json!({}));
+    let window_id = window.get("id").and_then(Value::as_i64).unwrap_or(-1);
+    let query = found.get("query").and_then(Value::as_str).unwrap_or("");
+    let total = found.get("total_nodes").and_then(Value::as_u64).unwrap_or(0);
+    let matches = found
+        .get("matches")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    if matches.is_empty() {
+        let roles = found
+            .get("roles")
+            .and_then(Value::as_object)
+            .map(|roles| {
+                roles
+                    .iter()
+                    .map(|(role, count)| format!("{role}={count}"))
+                    .take(10)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        return format!(
+            "No elements matched \"{query}\" in window {window_id} ({total} elements). Try a shorter or different term, or detail=\"tree\" to explore. Roles present: {roles}"
+        );
+    }
+
+    let mut out = format!(
+        "{} match(es) for \"{query}\" in window {window_id} (of {total} elements):\n",
+        matches.len()
+    );
+    for item in &matches {
+        let index = item.get("index").and_then(Value::as_i64).unwrap_or(-1);
+        let role = item.get("role").and_then(Value::as_str).unwrap_or("element");
+        let name = item.get("name").and_then(Value::as_str).unwrap_or("");
+        out.push_str(&format!("[{index}] {role} \"{name}\""));
+        let states = item
+            .get("states")
+            .and_then(Value::as_array)
+            .map(|states| {
+                states
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        if !states.is_empty() {
+            out.push_str(&format!(" ({states})"));
+        }
+        if let Some(value) = item.get("value").and_then(Value::as_str) {
+            if !value.is_empty() && value != name {
+                out.push_str(&format!(" value={value:?}"));
+            }
+        }
+        let actions = item
+            .get("actions")
+            .and_then(Value::as_array)
+            .map(|actions| {
+                actions
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|action| !action.eq_ignore_ascii_case("raise"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        if !actions.is_empty() {
+            out.push_str(&format!(" actions: {actions}"));
+        }
+        out.push_str(&format!(
+            " center=({}, {})\n",
+            item.get("center_x").and_then(Value::as_i64).unwrap_or(0),
+            item.get("center_y").and_then(Value::as_i64).unwrap_or(0),
+        ));
+    }
+    out
+}
+
+fn window_state_text(state: &Value) -> String {    let mut out = header_text(state);
     if let Some(tree) = state
         .get("accessibility")
         .and_then(|a| a.get("tree"))
@@ -698,6 +794,37 @@ fn tool_specs() -> Vec<Value> {
                     }
                 },
                 "required": ["window_id"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "find_elements",
+            "Search the accessibility tree and return only the matching elements, each with its \
+             element_index and screen centre. Use this instead of reading the whole tree when you \
+             know what you are looking for (for example 'save', 'address bar' or 'search'). \
+             Matching is case- and accent-insensitive; every word must appear in the element's \
+             role, name, value, description or automation id.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "window_id": window_id,
+                    "query": {
+                        "type": "string",
+                        "description": "Words to look for, e.g. 'guardar' or 'barra direcciones'."
+                    },
+                    "roles": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional role filter, e.g. ['button', 'text field']."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "description": "Maximum number of matches. Defaults to 20."
+                    }
+                },
+                "required": ["window_id", "query"],
                 "additionalProperties": false
             }),
         ),

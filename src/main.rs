@@ -280,6 +280,7 @@ fn dispatch_inner(
             Ok(json!(window.to_protocol()))
         }
         "get_window_state" => app.get_window_state(params, budget_ms).map_err(DispatchError::from),
+        "find_elements" => app.find_elements(params, budget_ms).map_err(DispatchError::from),
         "activate_window" => {
             let window = window_from_params(params)?;
             sys::activate(window.hwnd)?;
@@ -460,6 +461,24 @@ fn dispatch_inner(
 
 fn round(value: f64) -> i32 {
     value.round() as i32
+}
+
+/// Lowercase and strip common Latin diacritics so "Busqueda" matches "Búsqueda".
+fn normalize(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.to_lowercase().chars() {
+        out.push(match ch {
+            'á' | 'à' | 'ä' | 'â' | 'ã' => 'a',
+            'é' | 'è' | 'ë' | 'ê' => 'e',
+            'í' | 'ì' | 'ï' | 'î' => 'i',
+            'ó' | 'ò' | 'ö' | 'ô' | 'õ' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' => 'u',
+            'ñ' => 'n',
+            'ç' => 'c',
+            other => other,
+        });
+    }
+    out
 }
 
 /// Adapt a unit-returning operation to the JSON result type used by dispatch.
@@ -723,6 +742,93 @@ impl App {
         ))
     }
 
+    /// Search the accessibility snapshot and return only matching elements.
+    fn find_elements(&mut self, params: &Value, budget_ms: Option<u64>) -> Result<Value, String> {
+        let mut window = window_from_params(params)?;
+        let query = req_str(params, "query")?;
+        if query.trim().is_empty() {
+            return Err("query is required".to_string());
+        }
+        prepare_window(&window)?;
+        if let Some(fresh) = sys::window_by_id_live(window.id) {
+            window = fresh;
+        }
+        let limit = arg_i64(params, "limit").unwrap_or(20).clamp(1, 100) as usize;
+        let roles: Vec<String> = params
+            .get("roles")
+            .and_then(Value::as_array)
+            .map(|roles| {
+                roles
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|role| role.trim().to_ascii_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let terms: Vec<String> = query
+            .split_whitespace()
+            .map(normalize)
+            .filter(|term| !term.is_empty())
+            .collect();
+
+        let walk_budget = Duration::from_millis(
+            budget_ms
+                .unwrap_or(10_000)
+                .saturating_sub(2_500)
+                .clamp(800, 5_500),
+        );
+        let snapshot = self.uia()?.snapshot(window.id, window.hwnd, true, walk_budget, true, true)?;
+
+        let mut matches: Vec<Value> = Vec::new();
+        for node in &snapshot.nodes {
+            if node.index == usize::MAX || node.offscreen {
+                continue;
+            }
+            if !roles.is_empty() && !roles.contains(&node.role.to_ascii_lowercase()) {
+                continue;
+            }
+            let haystack = normalize(&format!(
+                "{} {} {} {} {}",
+                node.role, node.name, node.value, node.description, node.automation_id
+            ));
+            if !terms.iter().all(|term| haystack.contains(term.as_str())) {
+                continue;
+            }
+            let width = (node.rect.right - node.rect.left).max(0);
+            let height = (node.rect.bottom - node.rect.top).max(0);
+            matches.push(json!({
+                "index": node.index,
+                "role": node.role,
+                "name": node.name,
+                "value": node.value,
+                "states": node.states,
+                "actions": node.actions,
+                "center_x": node.rect.left + width / 2,
+                "center_y": node.rect.top + height / 2,
+                "width": width,
+                "height": height,
+            }));
+            if matches.len() >= limit {
+                break;
+            }
+        }
+
+        let mut role_counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        for node in &snapshot.nodes {
+            if node.index != usize::MAX {
+                *role_counts.entry(node.role.clone()).or_insert(0) += 1;
+            }
+        }
+
+        Ok(json!({
+            "window": window.to_protocol(),
+            "query": query,
+            "matches": matches,
+            "total_nodes": snapshot.nodes.len(),
+            "roles": role_counts,
+        }))
+    }
+
     /// Bring a freshly launched window to the foreground and wait until it has
     /// laid out UI, so the very next input call cannot race window startup.
     fn ready_window(&mut self, window: &sys::WindowInfo) -> Value {
@@ -771,9 +877,14 @@ impl App {
         let uia = self.uia()?;
         uia.scroll_into_view(window.id, index);
         let node = uia.cached_node(window.id, index)?;
-        if node.rect.right <= node.rect.left || node.rect.bottom <= node.rect.top {
+        if node.offscreen
+            || node.rect.right <= node.rect.left
+            || node.rect.bottom <= node.rect.top
+            || node.rect.left <= -30_000
+            || node.rect.top <= -30_000
+        {
             return Err(format!(
-                "element_index {index} has no clickable bounds; take a new screenshot and try again"
+                "element_index {index} is offscreen or has no usable bounds; call activate_window or scroll it into view first"
             ));
         }
         let screen_x = node.rect.left + (node.rect.right - node.rect.left) / 2;
@@ -813,8 +924,13 @@ impl App {
         }
         // Fall back to a wheel event over the element's centre.
         let node = self.uia()?.cached_node(window.id, index)?;
-        if node.rect.right <= node.rect.left || node.rect.bottom <= node.rect.top {
-            return Err(format!("element_index {index} has no scrollable bounds").into());
+        if node.offscreen
+            || node.rect.right <= node.rect.left
+            || node.rect.bottom <= node.rect.top
+            || node.rect.left <= -30_000
+            || node.rect.top <= -30_000
+        {
+            return Err(format!("element_index {index} is offscreen or has no scrollable bounds").into());
         }
         let screen_x = node.rect.left + (node.rect.right - node.rect.left) / 2;
         let screen_y = node.rect.top + (node.rect.bottom - node.rect.top) / 2;
