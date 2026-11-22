@@ -376,6 +376,11 @@ fn foreground_is(hwnd: HWND) -> bool {
     }
 }
 
+/// Whether this window (or one of its popups) currently owns the foreground.
+pub fn is_foreground(hwnd: HWND) -> bool {
+    foreground_is(hwnd)
+}
+
 pub fn is_minimized(hwnd: HWND) -> bool {
     unsafe { IsIconic(hwnd).as_bool() }
 }

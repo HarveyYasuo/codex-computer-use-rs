@@ -194,15 +194,24 @@ windows, read state, act, and verify.
 
 Notes:
 
-- `get_window_state` accepts `detail` (`both` | `screenshot` | `tree`, default `both`) and
-  `compact` (default `true`). Screenshots are dramatically cheaper than the
-  accessibility tree: on a full YouTube page the tree is ~120k characters
-  (~30k tokens) while the JPEG costs ~1.3k tokens and 150 ms instead of 2.2 s.
-  Use `detail: "screenshot"` for visual checks and `detail: "tree"` to locate an
-  element. `compact: true` drops `AutomationId`, `Raise`-only action lines and
-  long descriptions, cutting the tree by roughly a third.
+- `get_window_state` accepts `detail` (`both` | `screenshot` | `tree`, default `both`),
+  `compact` (default `true`), `visible_only` (default `true`), `dedupe` (default
+  `true`) and `max_dimension` (default `1280`). On a full YouTube page the
+  accessibility tree shrinks from ~121k characters (~30k tokens) to ~17.5k
+  characters (~4.4k tokens) — an 86% reduction — because offscreen and purely
+  structural nodes are dropped, `AutomationId`/`Raise` lines are removed and the
+  indentation is tighter. Element indices are renumbered consistently, so
+  `click`/`set_value` keep working (verified by clicking the search box through
+  its pruned index).
+- Screenshots are downscaled so the longest side is 1280 px (1920×1080 → 1280×720,
+  ~1.2k tokens instead of ~2.8k). Coordinates stay in the returned image's space
+  and are mapped back to the screen automatically.
+- Identical consecutive trees for the same window are replaced by a one-line
+  note; the ids from the previous snapshot stay valid. Send `dedupe: false` to
+  force the full tree.
 - Every snapshot stays in the conversation, so the cumulative cost grows with
-  each call. Re-read state only after actions that change the screen.
+  each call. Re-read state only after actions that change the screen, and prefer
+  `detail: "screenshot"` for visual checks (~1.2k tokens, ~150 ms).
 - `launch_app` brings the new window to the foreground and waits (up to 6 s)
   until it has laid out UI, then reports `ready`. Keyboard input is only sent
   after activation is confirmed: if a window refuses the foreground, the call

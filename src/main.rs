@@ -34,6 +34,8 @@ struct Shot {
     origin_y: i32,
     width: i32,
     height: i32,
+    /// Source pixels per image pixel (1.0 when the capture is not downscaled).
+    scale: f64,
 }
 
 pub(crate) struct App {
@@ -42,6 +44,7 @@ pub(crate) struct App {
     shots: std::collections::HashMap<i64, Shot>,
     drag: Option<(String, input::MouseButton)>,
     desktop_origin: (i32, i32),
+    desktop_scale: f64,
     should_exit: bool,
 }
 
@@ -53,6 +56,7 @@ impl App {
             shots: std::collections::HashMap::new(),
             drag: None,
             desktop_origin: (0, 0),
+            desktop_scale: 1.0,
             should_exit: false,
         }
     }
@@ -361,9 +365,11 @@ fn dispatch_inner(
 
         // ---- full desktop API -------------------------------------------------
         "desktop_get_screenshot" => {
-            let capture = capture::capture_desktop()?;
+            let max_dimension = arg_i64(params, "max_dimension").unwrap_or(0).max(0) as u32;
+            let capture = capture::capture_desktop(max_dimension)?;
             let rect = sys::virtual_screen_rect();
             app.desktop_origin = (rect.left, rect.top);
+            app.desktop_scale = capture.scale();
             Ok(json!({ "url": capture.data_url() }))
         }
         "desktop_click" => {
@@ -372,8 +378,8 @@ fn dispatch_inner(
             let button = input::MouseButton::parse(arg_str(params, "mouse_button").as_deref())?;
             let count = arg_i64(params, "click_count").unwrap_or(1).clamp(1, 3) as u32;
             unit(input::click_at(
-                app.desktop_origin.0 + round(x),
-                app.desktop_origin.1 + round(y),
+                app.desktop_origin.0 + round(x * app.desktop_scale),
+                app.desktop_origin.1 + round(y * app.desktop_scale),
                 button,
                 count,
             ))
@@ -384,8 +390,8 @@ fn dispatch_inner(
             let dx = arg_f64(params, "delta_x").unwrap_or(0.0);
             let dy = arg_f64(params, "delta_y").unwrap_or(0.0);
             unit(input::scroll_wheel_at(
-                app.desktop_origin.0 + round(x),
-                app.desktop_origin.1 + round(y),
+                app.desktop_origin.0 + round(x * app.desktop_scale),
+                app.desktop_origin.1 + round(y * app.desktop_scale),
                 dx,
                 dy,
             ))
@@ -393,7 +399,10 @@ fn dispatch_inner(
         "desktop_move" => {
             let x = req_f64(params, "x")?;
             let y = req_f64(params, "y")?;
-            unit(input::move_to(app.desktop_origin.0 + round(x), app.desktop_origin.1 + round(y)))
+            unit(input::move_to(
+                app.desktop_origin.0 + round(x * app.desktop_scale),
+                app.desktop_origin.1 + round(y * app.desktop_scale),
+            ))
         }
         "desktop_mouse_down" => {
             let x = req_f64(params, "x")?;
@@ -401,8 +410,8 @@ fn dispatch_inner(
             let drag_id = req_str(params, "drag_id")?;
             app.drag = Some((drag_id, input::MouseButton::Left));
             unit(input::mouse_down(
-                app.desktop_origin.0 + round(x),
-                app.desktop_origin.1 + round(y),
+                app.desktop_origin.0 + round(x * app.desktop_scale),
+                app.desktop_origin.1 + round(y * app.desktop_scale),
                 input::MouseButton::Left,
             ))
         }
@@ -596,21 +605,26 @@ impl App {
 
         let mut screenshots = Vec::new();
         if include_screenshot {
+            let max_dimension = arg_i64(params, "max_dimension").unwrap_or(0).max(0) as u32;
             let capture_started = Instant::now();
-            let capture = capture::capture_window(window.hwnd, window.rect)?;
+            let capture = capture::capture_window(window.hwnd, window.rect, max_dimension)?;
             eprintln!(
-                "codex-computer-use: window capture {}x{} in {}ms",
+                "codex-computer-use: window capture {}x{} (source {}x{}) in {}ms",
                 capture.width,
                 capture.height,
+                capture.source_width,
+                capture.source_height,
                 capture_started.elapsed().as_millis()
             );
-            let (origin_x, origin_y) = shot_origin(window.rect, capture.width, capture.height);
+            let (origin_x, origin_y) =
+                shot_origin(window.rect, capture.source_width, capture.source_height);
             let shot = Shot {
                 id: "screenshot-0".to_string(),
                 origin_x,
                 origin_y,
                 width: capture.width,
                 height: capture.height,
+                scale: capture.scale(),
             };
             screenshots.push(Screenshot {
                 id: shot.id.clone(),
@@ -625,12 +639,18 @@ impl App {
         }
 
         let compact = arg_bool(params, "compact").unwrap_or(false);
+        let visible_only = arg_bool(params, "visible_only").unwrap_or(false);
         let include_tree = arg_bool(params, "include_tree").unwrap_or(true);
         let accessibility = if include_tree {
             let uia_started = Instant::now();
-            let snapshot = self
-                .uia()?
-                .snapshot(window.id, window.hwnd, include_text, walk_budget, compact)?;
+            let snapshot = self.uia()?.snapshot(
+                window.id,
+                window.hwnd,
+                include_text,
+                walk_budget,
+                compact,
+                visible_only,
+            )?;
             eprintln!(
                 "codex-computer-use: accessibility {} nodes in {}ms",
                 snapshot.nodes.len(),
@@ -665,7 +685,7 @@ impl App {
         verb: &str,
     ) -> Result<(i32, i32), String> {
         let shot = self.shots.get(&window.id);
-        let (origin_x, origin_y, width, height) = match shot {
+        let (origin_x, origin_y, width, height, scale) = match shot {
             Some(shot) => {
                 if let Some(id) = screenshot_id {
                     if id != shot.id {
@@ -674,13 +694,14 @@ impl App {
                         ));
                     }
                 }
-                (shot.origin_x, shot.origin_y, shot.width, shot.height)
+                (shot.origin_x, shot.origin_y, shot.width, shot.height, shot.scale)
             }
             None => (
                 window.rect.left,
                 window.rect.top,
                 window.rect.right - window.rect.left,
                 window.rect.bottom - window.rect.top,
+                1.0,
             ),
         };
         let local_x = round(x);
@@ -690,7 +711,10 @@ impl App {
                 "{verb} ({local_x}, {local_y}) is outside window bounds {{ originX: 0, originY: 0, width: {width}, height: {height} }}"
             ));
         }
-        Ok((origin_x + local_x, origin_y + local_y))
+        Ok((
+            origin_x + (local_x as f64 * scale).round() as i32,
+            origin_y + (local_y as f64 * scale).round() as i32,
+        ))
     }
 
     /// Bring a freshly launched window to the foreground and wait until it has
@@ -945,3 +969,4 @@ mod tests {
         assert_eq!(approved_apps(&meta), None);
     }
 }
+

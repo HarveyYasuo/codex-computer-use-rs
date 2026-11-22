@@ -36,6 +36,10 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 pub struct Capture {
     pub width: i32,
     pub height: i32,
+    /// Dimensions before any downscale, used to map model coordinates back to
+    /// screen coordinates.
+    pub source_width: i32,
+    pub source_height: i32,
     pub jpeg: Vec<u8>,
 }
 
@@ -43,6 +47,14 @@ impl Capture {
     pub fn data_url(&self) -> String {
         let encoded = base64::engine::general_purpose::STANDARD.encode(&self.jpeg);
         format!("data:image/jpeg;base64,{encoded}")
+    }
+
+    pub fn scale(&self) -> f64 {
+        if self.width > 0 {
+            self.source_width as f64 / self.width as f64
+        } else {
+            1.0
+        }
     }
 }
 
@@ -105,6 +117,7 @@ fn frame_to_jpeg(
     frame: &Direct3D11CaptureFrame,
     g: &Graphics,
     quality: u8,
+    max_dimension: u32,
 ) -> Result<Capture, String> {
     let surface: IDirect3DSurface = frame.Surface().map_err(|e| format!("Direct3D11CaptureFrame.Surface failed: {e}"))?;
     let dxgi: IDXGISurface = surface.cast().map_err(|e| format!("cast surface to IDXGISurface: {e}"))?;
@@ -153,8 +166,42 @@ fn frame_to_jpeg(
         g.context.Unmap(&staging, 0);
     }
 
-    let jpeg = encode_jpeg(&rgb, width as u32, height as u32, quality)?;
-    Ok(Capture { width: width as i32, height: height as i32, jpeg })
+    let (jpeg, out_width, out_height) =
+        encode_scaled(&rgb, width as u32, height as u32, quality, max_dimension)?;
+    Ok(Capture {
+        width: out_width as i32,
+        height: out_height as i32,
+        source_width: width as i32,
+        source_height: height as i32,
+        jpeg,
+    })
+}
+
+fn encode_scaled(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    quality: u8,
+    max_dimension: u32,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let longest = width.max(height);
+    if max_dimension > 0 && longest > max_dimension {
+        let factor = max_dimension as f32 / longest as f32;
+        let new_width = ((width as f32 * factor).round() as u32).max(1);
+        let new_height = ((height as f32 * factor).round() as u32).max(1);
+        let source = image::RgbImage::from_raw(width, height, rgb.to_vec())
+            .ok_or_else(|| "capture buffer has the wrong size".to_string())?;
+        let resized = image::imageops::resize(
+            &source,
+            new_width,
+            new_height,
+            image::imageops::FilterType::Lanczos3,
+        );
+        let jpeg = encode_jpeg(resized.as_raw(), new_width, new_height, quality)?;
+        Ok((jpeg, new_width, new_height))
+    } else {
+        Ok((encode_jpeg(rgb, width, height, quality)?, width, height))
+    }
 }
 
 fn encode_jpeg(rgb: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u8>, String> {
@@ -165,7 +212,7 @@ fn encode_jpeg(rgb: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u
     Ok(jpeg)
 }
 
-fn capture_item(item: &GraphicsCaptureItem, g: &Graphics) -> Result<Capture, String> {
+fn capture_item(item: &GraphicsCaptureItem, g: &Graphics, max_dimension: u32) -> Result<Capture, String> {
     let size = item.Size().map_err(|e| format!("GraphicsCaptureItem.Size failed: {e}"))?;
     if size.Width <= 0 || size.Height <= 0 {
         return Err("capture item has invalid size".to_string());
@@ -198,29 +245,29 @@ fn capture_item(item: &GraphicsCaptureItem, g: &Graphics) -> Result<Capture, Str
     let _ = session.Close();
     let _ = pool.Close();
     let frame = frame.ok_or_else(|| "no capture frame was produced".to_string())?;
-    frame_to_jpeg(&frame, g, 80)
+    frame_to_jpeg(&frame, g, 80, max_dimension)
 }
 
 /// Capture a window through WGC, falling back to GDI when WGC is unavailable
 /// (for example, minimized windows or unsupported compositions).
-pub fn capture_window(hwnd: HWND, rect: RECT) -> Result<Capture, String> {
+pub fn capture_window(hwnd: HWND, rect: RECT, max_dimension: u32) -> Result<Capture, String> {
     let g = graphics()?;
     let result = (|| -> Result<Capture, String> {
         let interop = interop()?;
         let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd) }
             .map_err(|e| format!("IGraphicsCaptureItemInterop.CreateForWindow failed: {e}"))?;
-        capture_item(&item, g)
+        capture_item(&item, g, max_dimension)
     })();
     match result {
         Ok(capture) => Ok(capture),
-        Err(wgc_error) => capture_rect_gdi(rect).map_err(|gdi_error| {
+        Err(wgc_error) => capture_rect_gdi(rect, max_dimension).map_err(|gdi_error| {
             format!("WGC capture failed: {wgc_error}; GDI capture failed: {gdi_error}")
         }),
     }
 }
 
 /// Capture a monitor (used by the full-desktop API).
-pub fn capture_monitor(monitor: isize) -> Result<Capture, String> {
+pub fn capture_monitor(monitor: isize, max_dimension: u32) -> Result<Capture, String> {
     let g = graphics()?;
     let result = (|| -> Result<Capture, String> {
         let interop = interop()?;
@@ -230,13 +277,13 @@ pub fn capture_monitor(monitor: isize) -> Result<Capture, String> {
             ))
         }
         .map_err(|e| format!("IGraphicsCaptureItemInterop.CreateForMonitor failed: {e}"))?;
-        capture_item(&item, g)
+        capture_item(&item, g, max_dimension)
     })();
     match result {
         Ok(capture) => Ok(capture),
         Err(wgc_error) => {
             let rect = monitor_rect(monitor);
-            capture_rect_gdi(rect).map_err(|gdi_error| {
+            capture_rect_gdi(rect, max_dimension).map_err(|gdi_error| {
                 format!("WGC monitor capture failed: {wgc_error}; GDI capture failed: {gdi_error}")
             })
         }
@@ -246,16 +293,16 @@ pub fn capture_monitor(monitor: isize) -> Result<Capture, String> {
 /// Capture the whole virtual desktop (all monitors). Uses WGC when the desktop
 /// matches the primary monitor, otherwise a GDI BitBlt over the virtual screen
 /// so coordinates stay aligned with `GetSystemMetrics(SM_*VIRTUALSCREEN)`.
-pub fn capture_desktop() -> Result<Capture, String> {
+pub fn capture_desktop(max_dimension: u32) -> Result<Capture, String> {
     let virtual_rect = crate::sys::virtual_screen_rect();
-    if let Ok(capture) = capture_monitor(crate::sys::primary_monitor()) {
+    if let Ok(capture) = capture_monitor(crate::sys::primary_monitor(), max_dimension) {
         let width = virtual_rect.right - virtual_rect.left;
         let height = virtual_rect.bottom - virtual_rect.top;
         if capture.width == width && capture.height == height {
             return Ok(capture);
         }
     }
-    capture_rect_gdi(virtual_rect)
+    capture_rect_gdi(virtual_rect, max_dimension)
 }
 
 fn monitor_rect(monitor: isize) -> RECT {
@@ -274,7 +321,7 @@ fn monitor_rect(monitor: isize) -> RECT {
 }
 
 /// GDI BitBlt capture of an on-screen rectangle. Returns BGRA pixels encoded as JPEG.
-pub fn capture_rect_gdi(rect: RECT) -> Result<Capture, String> {
+pub fn capture_rect_gdi(rect: RECT, max_dimension: u32) -> Result<Capture, String> {
     let width = (rect.right - rect.left).max(1);
     let height = (rect.bottom - rect.top).max(1);
     unsafe {
@@ -327,7 +374,15 @@ pub fn capture_rect_gdi(rect: RECT) -> Result<Capture, String> {
             rgb[o + 1] = pixels[i + 1];
             rgb[o + 2] = pixels[i];
         }
-        let jpeg = encode_jpeg(&rgb, width as u32, height as u32, 80)?;
-        Ok(Capture { width, height, jpeg })
+        let (jpeg, out_width, out_height) =
+            encode_scaled(&rgb, width as u32, height as u32, 80, max_dimension)?;
+        Ok(Capture {
+            width: out_width as i32,
+            height: out_height as i32,
+            source_width: width,
+            source_height: height,
+            jpeg,
+        })
     }
 }
+

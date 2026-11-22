@@ -34,6 +34,7 @@ Computer Use at any time by pressing the physical Escape key.";
 
 pub fn serve() -> Result<(), String> {
     let mut app = App::new();
+    let mut trees: std::collections::HashMap<i64, (u64, usize)> = std::collections::HashMap::new();
     let stdin = std::io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     let stdout = std::io::stdout();
@@ -69,7 +70,7 @@ pub fn serve() -> Result<(), String> {
             "initialize" => Ok(initialize_result(&params)),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tool_specs() })),
-            "tools/call" => call_tool(&mut app, &params),
+            "tools/call" => call_tool(&mut app, &mut trees, &params),
             "resources/list" => Ok(json!({ "resources": [] })),
             "resources/templates/list" => Ok(json!({ "resourceTemplates": [] })),
             "prompts/list" => Ok(json!({ "prompts": [] })),
@@ -110,7 +111,11 @@ fn initialize_result(params: &Value) -> Value {
     })
 }
 
-fn call_tool(app: &mut App, params: &Value) -> Result<Value, (i64, String)> {
+fn call_tool(
+    app: &mut App,
+    trees: &mut std::collections::HashMap<i64, (u64, usize)>,
+    params: &Value,
+) -> Result<Value, (i64, String)> {
     let name = params
         .get("name")
         .and_then(Value::as_str)
@@ -119,7 +124,7 @@ fn call_tool(app: &mut App, params: &Value) -> Result<Value, (i64, String)> {
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    match dispatch_tool(app, name, &arguments) {
+    match dispatch_tool(app, trees, name, &arguments) {
         Ok(content) => Ok(json!({ "content": content, "isError": false })),
         Err(message) => Ok(json!({
             "content": [{ "type": "text", "text": message }],
@@ -128,7 +133,12 @@ fn call_tool(app: &mut App, params: &Value) -> Result<Value, (i64, String)> {
     }
 }
 
-fn dispatch_tool(app: &mut App, name: &str, args: &Value) -> Result<Vec<Value>, String> {
+fn dispatch_tool(
+    app: &mut App,
+    trees: &mut std::collections::HashMap<i64, (u64, usize)>,
+    name: &str,
+    args: &Value,
+) -> Result<Vec<Value>, String> {
     match name {
         "list_windows" => {
             let windows = call_helper(app, "list_windows", &json!({}))?;
@@ -144,10 +154,23 @@ fn dispatch_tool(app: &mut App, name: &str, args: &Value) -> Result<Vec<Value>, 
                 .get("compact")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
+            let visible_only = args
+                .get("visible_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let dedupe = args
+                .get("dedupe")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             let include_text = args
                 .get("include_text")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
+            let max_dimension = args
+                .get("max_dimension")
+                .and_then(Value::as_i64)
+                .unwrap_or(1280)
+                .max(0) as u32;
             let (screenshot, tree) = match detail {
                 "screenshot" => (true, false),
                 "tree" => (false, true),
@@ -162,20 +185,38 @@ fn dispatch_tool(app: &mut App, name: &str, args: &Value) -> Result<Vec<Value>, 
                     "include_tree": tree,
                     "include_text": include_text && tree,
                     "compact": compact,
+                    "visible_only": visible_only,
+                    "max_dimension": max_dimension,
                 }),
             )?;
             let mut blocks = Vec::new();
             if tree {
-                blocks.push(text(window_state_text(&state)));
+                let tree_text = state
+                    .get("accessibility")
+                    .and_then(|accessibility| accessibility.get("tree"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let hash = {
+                    use std::hash::{Hash, Hasher};
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    tree_text.hash(&mut hasher);
+                    hasher.finish()
+                };
+                let previous = trees.insert(window_id, (hash, tree_text.len()));
+                let unchanged = dedupe && previous.map(|(old, _)| old) == Some(hash);
+                if unchanged {
+                    blocks.push(text(format!(
+                        "{}Accessibility tree unchanged since the previous snapshot ({} chars); the element ids from that snapshot are still valid. Send dedupe=false to get it again.",
+                        header_text(&state),
+                        tree_text.len()
+                    )));
+                } else {
+                    blocks.push(text(window_state_text(&state)));
+                }
             } else {
-                let shot = state
-                    .get("screenshots")
-                    .and_then(Value::as_array)
-                    .and_then(|shots| shots.first());
                 blocks.push(text(format!(
-                    "window id={window_id} screenshot only: {}x{} (coordinates are relative to this image)",
-                    shot.and_then(|s| s.get("width")).and_then(Value::as_i64).unwrap_or(0),
-                    shot.and_then(|s| s.get("height")).and_then(Value::as_i64).unwrap_or(0),
+                    "{}Screenshot only; coordinates are relative to this image.",
+                    header_text(&state)
                 )));
             }
             if screenshot {
@@ -349,7 +390,7 @@ fn dispatch_tool(app: &mut App, name: &str, args: &Value) -> Result<Vec<Value>, 
             ))])
         }
         "desktop_screenshot" => {
-            let shot = call_helper(app, "desktop_get_screenshot", &json!({}))?;
+            let shot = call_helper(app, "desktop_get_screenshot", &json!({ "max_dimension": 1280 }))?;
             let url = shot
                 .get("url")
                 .and_then(Value::as_str)
@@ -531,6 +572,22 @@ fn list_windows_text(windows: &Value) -> String {
 }
 
 fn window_state_text(state: &Value) -> String {
+    let mut out = header_text(state);
+    if let Some(tree) = state
+        .get("accessibility")
+        .and_then(|a| a.get("tree"))
+        .and_then(Value::as_str)
+    {
+        out.push_str("\nAccessibility tree (numbers in brackets are element_index):\n");
+        out.push_str(tree);
+        if !tree.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn header_text(state: &Value) -> String {
     let window = state.get("window").cloned().unwrap_or_else(|| json!({}));
     let mut out = String::new();
     out.push_str(&format!(
@@ -552,17 +609,6 @@ fn window_state_text(state: &Value) -> String {
             shot.get("originX").and_then(Value::as_i64).unwrap_or(0),
             shot.get("originY").and_then(Value::as_i64).unwrap_or(0),
         ));
-    }
-    if let Some(tree) = state
-        .get("accessibility")
-        .and_then(|a| a.get("tree"))
-        .and_then(Value::as_str)
-    {
-        out.push_str("\nAccessibility tree ([ID: n] values are element_index):\n");
-        out.push_str(tree);
-        if !tree.ends_with('\n') {
-            out.push('\n');
-        }
     }
     out
 }
@@ -605,11 +651,12 @@ fn tool_specs() -> Vec<Value> {
         tool(
             "get_window_state",
             "Capture a window and return a JPEG screenshot plus its accessibility tree. \
-             The tree lists roles, names, states, values, secondary actions and [ID: n] element \
-             indices. Coordinates for click/scroll/drag are relative to the screenshot (0,0 = top-left). \
-             Screenshots cost far fewer tokens than the tree: use detail='screenshot' when you only \
-             need to look, detail='tree' when you only need to find an element, and detail='both' \
-             for a full inspection. compact=true (default) drops redundant details from the tree.",
+             The tree lists roles, names, states, values, secondary actions and bracketed \
+             element indices. Coordinates for click/scroll/drag are relative to the screenshot \
+             (0,0 = top-left). Send the cheapest detail that answers your question: \
+             'screenshot' to look, 'tree' to find an element, 'both' for a full inspection. \
+             By default the tree hides offscreen and purely structural nodes, is compact, and \
+             repeats are replaced by a note when nothing changed.",
             json!({
                 "type": "object",
                 "properties": {
@@ -621,7 +668,20 @@ fn tool_specs() -> Vec<Value> {
                     },
                     "compact": {
                         "type": "boolean",
-                        "description": "Drop redundant tree details such as AutomationId, 'Raise' actions and long descriptions. Defaults to true."
+                        "description": "Drop AutomationId, 'Raise' actions, long descriptions and per-node padding. Defaults to true."
+                    },
+                    "visible_only": {
+                        "type": "boolean",
+                        "description": "Omit nodes that are offscreen or purely structural (nameless single-purpose containers). Defaults to true; document text still covers offscreen content."
+                    },
+                    "dedupe": {
+                        "type": "boolean",
+                        "description": "When the tree is identical to the previous snapshot of this window, return a one-line note instead of repeating it. Defaults to true."
+                    },
+                    "max_dimension": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Longest side of the returned screenshot in pixels (default 1280; 0 keeps full resolution). Smaller images cost fewer tokens."
                     },
                     "include_text": {
                         "type": "boolean",
@@ -918,3 +978,4 @@ mod tests {
         assert!(text.contains("[ID: 0]"));
     }
 }
+

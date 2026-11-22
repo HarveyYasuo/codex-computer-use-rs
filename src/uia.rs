@@ -243,21 +243,28 @@ impl Uia {
         include_text: bool,
         walk_budget: std::time::Duration,
         compact: bool,
+        visible_only: bool,
     ) -> Result<Snapshot, String> {
         let root = self.element_from_handle(hwnd)?;
-        let mut nodes = Vec::new();
-        let mut elements = Vec::new();
+        let mut raw: Vec<RawNode> = Vec::new();
         let mut budget = MAX_NODES;
         let mut deadline = Some(std::time::Instant::now() + walk_budget);
-        self.walk(&root, 0, &mut nodes, &mut elements, &mut budget, include_text, &mut deadline);
+        let root_index = self.collect(&root, 0, &mut raw, &mut budget, include_text, &mut deadline);
         let truncated = deadline.is_none() || budget == 0;
 
-        let mut text = String::new();
-        if let Some(first) = nodes.first() {
-            let title = if first.name.is_empty() { String::new() } else { first.name.clone() };
-            text.push_str(&format!("Window: \"{title}\""));
-            text.push('\n');
+        let mut nodes = Vec::new();
+        let mut elements = Vec::new();
+        if let Some(root_index) = root_index {
+            emit(&raw, root_index, 0, &mut nodes, &mut elements, visible_only, compact);
         }
+
+        let mut text = String::new();
+        let title = raw
+            .get(root_index.unwrap_or(0))
+            .map(|raw| raw.node.name.clone())
+            .unwrap_or_default();
+        text.push_str(&format!("Window: \"{title}\""));
+        text.push('\n');
         for node in &nodes {
             render_node(&mut text, node, compact);
         }
@@ -265,7 +272,11 @@ impl Uia {
             text.push_str("(truncated: the accessibility tree exceeded the helper's traversal limit)\n");
         }
 
-        let focused_element = self.focused_label(&root);
+        let focused_element = if crate::sys::is_foreground(hwnd) {
+            self.focused_label(&root)
+        } else {
+            None
+        };
         let (selected_text, selected_elements, document_text) = if include_text {
             (
                 self.selected_text(&root),
@@ -303,54 +314,74 @@ impl Uia {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn walk(
+    fn collect(
         &self,
         element: &IUIAutomationElement,
         depth: usize,
-        nodes: &mut Vec<Node>,
-        elements: &mut Vec<IUIAutomationElement>,
+        raw: &mut Vec<RawNode>,
         budget: &mut usize,
         include_text: bool,
         deadline: &mut Option<std::time::Instant>,
-    ) {
+    ) -> Option<usize> {
         if *budget == 0 || depth > MAX_DEPTH || deadline.is_none() {
-            return;
+            return None;
         }
         if crate::interrupt::requested() {
             *deadline = None;
-            return;
+            return None;
         }
         if let Some(limit) = *deadline {
             if std::time::Instant::now() >= limit {
                 *deadline = None;
-                return;
+                return None;
             }
         }
         *budget -= 1;
-        let node = self.describe_node(element, depth, nodes.len(), include_text);
-        nodes.push(node);
-        elements.push(element.clone());
+        let node = self.describe_node(element, depth, 0, include_text);
 
-        let children = self.children(element);
-        if children.is_empty() {
-            return;
-        }
-        let allowed = children.len().min(*budget);
-        for child in children.iter().take(allowed) {
+        let all_children = self.children(element);
+        let allowed = all_children.len().min(*budget);
+        let mut children = Vec::new();
+        for child in all_children.iter().take(allowed) {
             if deadline.is_none() {
                 break;
             }
-            self.walk(child, depth + 1, nodes, elements, budget, include_text, deadline);
+            if let Some(index) = self.collect(child, depth + 1, raw, budget, include_text, deadline) {
+                children.push(index);
+            }
         }
-        if allowed < children.len() {
-            let omitted = children.len() - allowed;
-            nodes.push(Node {
-                index: usize::MAX,
-                depth: depth + 1,
-                role: format!("(truncated: , omitted {omitted} children)"),
-                ..Default::default()
+
+        let mut subtree_visible = !node.offscreen;
+        if !subtree_visible {
+            subtree_visible = children.iter().any(|&index| raw[index].subtree_visible);
+        }
+
+        let index = raw.len();
+        raw.push(RawNode {
+            element: element.clone(),
+            node,
+            children,
+            subtree_visible,
+        });
+
+        if allowed < all_children.len() {
+            let omitted = all_children.len() - allowed;
+            let marker = raw.len();
+            raw.push(RawNode {
+                element: element.clone(),
+                node: Node {
+                    index: usize::MAX,
+                    depth: depth + 1,
+                    role: format!("(truncated: , omitted {omitted} children)"),
+                    ..Default::default()
+                },
+                children: Vec::new(),
+                subtree_visible: true,
             });
+            raw[index].children.push(marker);
         }
+
+        Some(index)
     }
 
     fn children(&self, element: &IUIAutomationElement) -> Vec<IUIAutomationElement> {
@@ -698,8 +729,69 @@ fn text_from_ranges(array: &IUIAutomationTextRangeArray) -> Option<String> {
     }
 }
 
+struct RawNode {
+    element: IUIAutomationElement,
+    node: Node,
+    children: Vec<usize>,
+    subtree_visible: bool,
+}
+
+/// Emit the pruned tree: drop invisible subtrees, hoist transparent containers
+/// and renumber element indices in render order.
+fn emit(
+    raw: &[RawNode],
+    index: usize,
+    depth: usize,
+    nodes: &mut Vec<Node>,
+    elements: &mut Vec<IUIAutomationElement>,
+    visible_only: bool,
+    compact: bool,
+) {
+    let raw_node = &raw[index];
+    let keep = if depth == 0 {
+        true
+    } else {
+        (!visible_only || raw_node.subtree_visible)
+            && !(compact && is_transparent(&raw_node.node))
+    };
+    if keep {
+        let mut node = raw_node.node.clone();
+        if node.index != usize::MAX {
+            node.index = nodes.len();
+        }
+        node.depth = depth;
+        nodes.push(node);
+        elements.push(raw_node.element.clone());
+        for &child in &raw_node.children {
+            emit(raw, child, depth + 1, nodes, elements, visible_only, compact);
+        }
+    } else {
+        for &child in &raw_node.children {
+            emit(raw, child, depth, nodes, elements, visible_only, compact);
+        }
+    }
+}
+
+/// A container that carries no information of its own: no name, value,
+/// description, state or real action.
+fn is_transparent(node: &Node) -> bool {
+    node.name.is_empty()
+        && node.value.is_empty()
+        && node.description.is_empty()
+        && node.states.is_empty()
+        && node
+            .actions
+            .iter()
+            .all(|action| action.eq_ignore_ascii_case("raise"))
+        && matches!(node.role.as_str(), "pane" | "group" | "custom" | "element")
+}
+
 fn render_node(out: &mut String, node: &Node, compact: bool) {
-    let indent = "  ".repeat(node.depth.min(MAX_DEPTH));
+    let indent = if compact {
+        " ".repeat(node.depth.min(MAX_DEPTH))
+    } else {
+        "  ".repeat(node.depth.min(MAX_DEPTH))
+    };
     if node.index == usize::MAX {
         out.push_str(&format!("{indent}{}\n", node.role));
         return;
@@ -717,7 +809,11 @@ fn render_node(out: &mut String, node: &Node, compact: bool) {
     if !states.is_empty() {
         out.push_str(&format!(" ({})", states.join(", ")));
     }
-    out.push_str(&format!(" [ID: {}]", node.index));
+    if compact {
+        out.push_str(&format!(" [{}]", node.index));
+    } else {
+        out.push_str(&format!(" [ID: {}]", node.index));
+    }
     if !node.automation_id.is_empty() && !compact {
         out.push_str(&format!(", AutomationId: {}", escape(&node.automation_id)));
     }
