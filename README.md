@@ -220,6 +220,11 @@ Notes:
   approval prompt the helper raises for `launch_app` and computer audio.
 - `codemode: false` is recommended so OpenCode passes screenshots to the model
   as native image content blocks rather than through the Code Mode sandbox.
+- The physical Escape key interrupts only while a request is running: the MCP
+  call returns the canonical "stopped by the user" error, but the server stays
+  alive. Pressing Escape while idle just hides the pill and never affects later
+  tasks; interrupts are also scoped to the session that was active and expire
+  after 20 seconds. In the Codex helper mode the process still exits with 130.
 - Use `permissions` with `effect: "deny"` and a pattern such as
   `computer_use_desktop_*` to hide whole-screen tools from an agent.
 - The physical Escape key still interrupts (the MCP process exits with 130 and

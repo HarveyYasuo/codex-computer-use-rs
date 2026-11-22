@@ -246,13 +246,19 @@ pub(crate) fn dispatch(
 ) -> Result<Value, DispatchError> {
     if crate::interrupt::take_interrupt() {
         return Err(DispatchError::Message(
-            "Computer Use was stopped by the user with the physical Escape key. Stop your work, do not call further Computer Use tools in this turn, and send a final message noting that the user stopped Computer Use."
-                .to_string(),
+            crate::interrupt::STOP_MESSAGE.to_string(),
         ));
     }
     crate::overlay::touch();
+    crate::interrupt::begin_request();
     let result = dispatch_inner(app, method, params, meta, budget_ms);
+    crate::interrupt::end_request();
     crate::overlay::touch();
+    if crate::interrupt::take_interrupt() {
+        return Err(DispatchError::Message(
+            crate::interrupt::STOP_MESSAGE.to_string(),
+        ));
+    }
     result
 }
 

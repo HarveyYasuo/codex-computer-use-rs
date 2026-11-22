@@ -61,6 +61,7 @@ const HALO_DIP: f32 = 64.0;
 
 static LAST_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
 static PULSE_MS: AtomicU64 = AtomicU64::new(0);
+static DISMISS: AtomicBool = AtomicBool::new(false);
 static STARTED: AtomicBool = AtomicBool::new(false);
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 
@@ -87,6 +88,12 @@ pub fn touch() {
 /// Play the click ripple on the cursor halo.
 pub fn pulse() {
     PULSE_MS.store(now_ms(), Ordering::Relaxed);
+}
+
+/// Hide immediately, as if the user dismissed the pill. New activity shows it
+/// again.
+pub fn dismiss() {
+    DISMISS.store(true, Ordering::SeqCst);
 }
 
 pub fn disabled() -> bool {
@@ -142,6 +149,8 @@ fn run() -> Result<(), String> {
     let mut alpha = 0.0f32;
     let mut visible = false;
     let mut shown_at: Option<Instant> = None;
+    let mut dismissed = false;
+    let mut last_activity_seen = 0u64;
     let hold = Duration::from_millis(hold_duration());
     let mut last_tick = Instant::now();
     let mut last_pulse = 0u64;
@@ -162,8 +171,16 @@ fn run() -> Result<(), String> {
 
         let elapsed = now_ms();
         let alpha_before = alpha;
-        let idle = elapsed.saturating_sub(LAST_ACTIVITY_MS.load(Ordering::Relaxed));
-        let active = idle < hold.as_millis() as u64;
+        let last_activity = LAST_ACTIVITY_MS.load(Ordering::Relaxed);
+        if last_activity != last_activity_seen {
+            last_activity_seen = last_activity;
+            dismissed = false;
+        }
+        if DISMISS.swap(false, Ordering::SeqCst) {
+            dismissed = true;
+        }
+        let idle = elapsed.saturating_sub(last_activity);
+        let active = !dismissed && idle < hold.as_millis() as u64;
         let mut target = if active { 1.0 } else { 0.0 };
         // Never flash for a single fast call: stay up for a minimum duration.
         if target == 0.0 {

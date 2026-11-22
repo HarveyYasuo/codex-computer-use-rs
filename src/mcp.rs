@@ -120,6 +120,11 @@ fn call_tool(
     trees: &mut std::collections::HashMap<i64, (u64, usize)>,
     params: &Value,
 ) -> Result<Value, (i64, String)> {
+    let session = params
+        .get("_meta")
+        .and_then(|meta| meta.get("ai.opencode/sessionID"))
+        .and_then(Value::as_str);
+    crate::interrupt::set_active_session(session);
     let name = params
         .get("name")
         .and_then(Value::as_str)
