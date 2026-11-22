@@ -191,6 +191,7 @@ windows, read state, act, and verify.
 | `computer_use_desktop_screenshot` | Full virtual desktop image |
 | `computer_use_desktop_click` / `_type_text` / `_press_key` / `_scroll` / `_drag` | Whole-screen input |
 | `computer_use_record_audio` | WASAPI loopback recording (WAV path) |
+| `computer_use_stats` | Call counts, capture/tree time and dedupe savings |
 
 Notes:
 
@@ -222,6 +223,9 @@ Notes:
   until it has laid out UI, then reports `ready`. Keyboard input is only sent
   after activation is confirmed: if a window refuses the foreground, the call
   fails instead of typing into another app.
+- `computer_use_stats` reports helper calls by method, total capture/tree time,
+  the last call's breakdown and how much dedupe saved, which makes it easy to
+  separate model latency from tool latency.
 - Tool calls are the user's consent: the MCP layer auto-approves the single
   approval prompt the helper raises for `launch_app` and computer audio.
 - `codemode: false` is recommended so OpenCode passes screenshots to the model

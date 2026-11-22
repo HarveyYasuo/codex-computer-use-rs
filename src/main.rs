@@ -46,12 +46,19 @@ pub(crate) struct App {
     desktop_origin: (i32, i32),
     desktop_scale: f64,
     visual: std::collections::HashMap<i64, (i32, i32, Vec<u8>)>,
+    stats_calls: u64,
+    stats_by_method: std::collections::BTreeMap<String, u64>,
+    stats_capture_ms: u64,
+    stats_tree_ms: u64,
+    stats_last: Option<Value>,
+    last_capture_ms: u64,
+    last_tree_ms: u64,
+    last_response_bytes: usize,
     should_exit: bool,
 }
 
 impl App {
-    pub(crate) fn new() -> Self {
-        Self {
+    pub(crate) fn new() -> Self {        Self {
             uia: None,
             recorder: None,
             shots: std::collections::HashMap::new(),
@@ -59,6 +66,14 @@ impl App {
             desktop_origin: (0, 0),
             desktop_scale: 1.0,
             visual: std::collections::HashMap::new(),
+            stats_calls: 0,
+            stats_by_method: std::collections::BTreeMap::new(),
+            stats_capture_ms: 0,
+            stats_tree_ms: 0,
+            stats_last: None,
+            last_capture_ms: 0,
+            last_tree_ms: 0,
+            last_response_bytes: 0,
             should_exit: false,
         }
     }
@@ -155,6 +170,7 @@ fn main() {
         };
         match serde_json::to_string(&response) {
             Ok(encoded) => {
+                app.note_response_bytes(encoded.len());
                 let _ = writeln!(writer, "{encoded}");
                 let _ = writer.flush();
             }
@@ -253,9 +269,26 @@ pub(crate) fn dispatch(
     }
     crate::overlay::touch();
     crate::interrupt::begin_request();
+    let started = Instant::now();
     let result = dispatch_inner(app, method, params, meta, budget_ms);
+    let total_ms = started.elapsed().as_millis() as u64;
     crate::interrupt::end_request();
     crate::overlay::touch();
+
+    app.stats_calls += 1;
+    *app.stats_by_method.entry(method.to_string()).or_insert(0) += 1;
+    app.stats_capture_ms += app.last_capture_ms;
+    app.stats_tree_ms += app.last_tree_ms;
+    app.stats_last = Some(json!({
+        "method": method,
+        "totalMs": total_ms,
+        "captureMs": app.last_capture_ms,
+        "treeMs": app.last_tree_ms,
+        "responseBytes": app.last_response_bytes,
+    }));
+    app.last_capture_ms = 0;
+    app.last_tree_ms = 0;
+
     if crate::interrupt::take_interrupt() {
         return Err(DispatchError::Message(
             crate::interrupt::STOP_MESSAGE.to_string(),
@@ -354,6 +387,13 @@ fn dispatch_inner(
             "uia": app.uia.is_some(),
             "recording": app.recorder.is_some(),
             "drag": app.drag.as_ref().map(|(id, _)| id.clone()),
+            "stats": {
+                "calls": app.stats_calls,
+                "byMethod": app.stats_by_method,
+                "captureMsTotal": app.stats_capture_ms,
+                "treeMsTotal": app.stats_tree_ms,
+                "last": app.stats_last,
+            },
         })),
         "end_turn" => {
             app.release_input();
@@ -562,6 +602,10 @@ fn app_hint(target: &str) -> Option<String> {
 }
 
 impl App {
+    pub(crate) fn note_response_bytes(&mut self, bytes: usize) {
+        self.last_response_bytes = bytes;
+    }
+
     fn uia(&mut self) -> Result<&mut uia::Uia, String> {
         if self.uia.is_none() {
             self.uia = Some(uia::Uia::new()?);
@@ -646,6 +690,7 @@ impl App {
             );
             let (origin_x, origin_y) =
                 shot_origin(window.rect, capture.source_width, capture.source_height);
+            self.last_capture_ms = capture_started.elapsed().as_millis() as u64;
             let visual_change = match self.visual.get(&window.id) {
                 Some((width, height, previous)) if *width == capture.width && *height == capture.height => {
                     Some(capture::change_ratio(previous, &capture.signature))
@@ -693,6 +738,7 @@ impl App {
                 snapshot.nodes.len(),
                 uia_started.elapsed().as_millis()
             );
+            self.last_tree_ms = uia_started.elapsed().as_millis() as u64;
             Some(AccessibilityState {
                 tree: snapshot.tree,
                 focused_element: snapshot.focused_element,

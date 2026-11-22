@@ -16,8 +16,7 @@ use serde_json::{json, Value};
 
 use crate::{DispatchError, App};
 
-const INSTRUCTIONS: &str = "\
-Computer Use drives the local Windows desktop. Typical workflow:
+const INSTRUCTIONS: &str = "Computer Use drives the local Windows desktop. Typical workflow:
 1. Call computer_use_list_windows to find a target window id.
 2. Call computer_use_get_window_state with that id. It returns a screenshot plus an \
 accessibility tree; coordinates are relative to that screenshot (0,0 is its top-left corner). \
@@ -39,9 +38,20 @@ relative to that screenshot as well.
 Prefer one action at a time and re-read state instead of guessing. The user can stop Computer \
 Use at any time by pressing the physical Escape key.";
 
-pub fn serve() -> Result<(), String> {
-    let mut app = App::new();
-    let mut trees: std::collections::HashMap<i64, (u64, usize)> = std::collections::HashMap::new();
+/// MCP-side bookkeeping: dedupe state and the counters surfaced by `stats`.
+#[derive(Default)]
+struct McpState {
+    trees: std::collections::HashMap<i64, (u64, usize)>,
+    tree_dedupes: u64,
+    tree_chars_saved: u64,
+    image_skips: u64,
+    image_tokens_saved: u64,
+    last_visual_change: Option<f32>,
+    last_image_skipped: bool,
+}
+
+pub fn serve() -> Result<(), String> {    let mut app = App::new();
+    let mut state = McpState::default();
     let stdin = std::io::stdin();
     let mut reader = BufReader::new(stdin.lock());
     let stdout = std::io::stdout();
@@ -77,7 +87,7 @@ pub fn serve() -> Result<(), String> {
             "initialize" => Ok(initialize_result(&params)),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tool_specs() })),
-            "tools/call" => call_tool(&mut app, &mut trees, &params),
+            "tools/call" => call_tool(&mut app, &mut state, &params),
             "resources/list" => Ok(json!({ "resources": [] })),
             "resources/templates/list" => Ok(json!({ "resourceTemplates": [] })),
             "prompts/list" => Ok(json!({ "prompts": [] })),
@@ -94,6 +104,7 @@ pub fn serve() -> Result<(), String> {
         };
         let _ = writeln!(writer, "{frame}");
         let _ = writer.flush();
+        app.note_response_bytes(frame.to_string().len());
     }
     Ok(())
 }
@@ -118,11 +129,7 @@ fn initialize_result(params: &Value) -> Value {
     })
 }
 
-fn call_tool(
-    app: &mut App,
-    trees: &mut std::collections::HashMap<i64, (u64, usize)>,
-    params: &Value,
-) -> Result<Value, (i64, String)> {
+fn call_tool(app: &mut App, mcp: &mut McpState, params: &Value) -> Result<Value, (i64, String)> {
     let session = params
         .get("_meta")
         .and_then(|meta| meta.get("ai.opencode/sessionID"))
@@ -136,7 +143,7 @@ fn call_tool(
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    match dispatch_tool(app, trees, name, &arguments) {
+    match dispatch_tool(app, mcp, name, &arguments) {
         Ok(content) => Ok(json!({ "content": content, "isError": false })),
         Err(message) => Ok(json!({
             "content": [{ "type": "text", "text": message }],
@@ -145,12 +152,7 @@ fn call_tool(
     }
 }
 
-fn dispatch_tool(
-    app: &mut App,
-    trees: &mut std::collections::HashMap<i64, (u64, usize)>,
-    name: &str,
-    args: &Value,
-) -> Result<Vec<Value>, String> {
+fn dispatch_tool(app: &mut App, mcp: &mut McpState, name: &str, args: &Value) -> Result<Vec<Value>, String> {
     match name {
         "list_windows" => {
             let windows = call_helper(app, "list_windows", &json!({}))?;
@@ -219,10 +221,12 @@ fn dispatch_tool(
                     tree_text.hash(&mut hasher);
                     hasher.finish()
                 };
-                let previous = trees.insert(window_id, (hash, tree_text.len()));
+                let previous = mcp.trees.insert(window_id, (hash, tree_text.len()));
                 let unchanged = dedupe && previous.map(|(old, _)| old) == Some(hash);
                 tree_unchanged = unchanged;
                 if unchanged {
+                    mcp.tree_dedupes += 1;
+                    mcp.tree_chars_saved += tree_text.len() as u64;
                     blocks.push(text(format!(
                         "{}Accessibility tree unchanged since the previous snapshot ({} chars); the element ids from that snapshot are still valid. Send dedupe=false to get it again.",
                         header_text(&state),
@@ -247,7 +251,19 @@ fn dispatch_tool(
                     .unwrap_or(1.0);
                 // Only skip a screenshot when the tree is also unchanged and the
                 // frame really is static; this is the "nothing happened" case.
+                mcp.last_visual_change = Some(visual_change as f32);
+                mcp.last_image_skipped = !force && tree && tree_unchanged && visual_change <= 0.02;
                 if !force && tree && tree_unchanged && visual_change <= 0.02 {
+                    mcp.image_skips += 1;
+                    if let Some(shot) = state
+                        .get("screenshots")
+                        .and_then(Value::as_array)
+                        .and_then(|shots| shots.first())
+                    {
+                        let width = shot.get("width").and_then(Value::as_i64).unwrap_or(0);
+                        let height = shot.get("height").and_then(Value::as_i64).unwrap_or(0);
+                        mcp.image_tokens_saved += ((width * height) / 750).max(0) as u64;
+                    }
                     blocks.push(text(format!(
                         "Screenshot unchanged since the previous snapshot ({:.1}% of tiles changed, below the 2% threshold); image omitted. Send force=true to capture it again.",
                         visual_change * 100.0
@@ -558,6 +574,10 @@ fn dispatch_tool(
                 "recorded {duration_ms} ms of computer audio to {path} (24 kHz stereo 16-bit WAV)"
             ))])
         }
+        "stats" => {
+            let helper = call_helper(app, "diagnostic_state", &json!({}))?;
+            Ok(vec![text(stats_text(&helper, mcp))])
+        }
         other => Err(format!("unknown computer-use tool: {other}")),
     }
 }
@@ -618,8 +638,52 @@ fn list_windows_text(windows: &Value) -> String {
     out
 }
 
-fn find_text(found: &Value) -> String {
-    let window = found.get("window").cloned().unwrap_or_else(|| json!({}));
+fn stats_text(helper: &Value, mcp: &McpState) -> String {
+    let pid = helper.get("pid").and_then(Value::as_u64).unwrap_or(0);
+    let stats = helper.get("stats").cloned().unwrap_or_else(|| json!({}));
+    let calls = stats.get("calls").and_then(Value::as_u64).unwrap_or(0);
+    let capture = stats.get("captureMsTotal").and_then(Value::as_u64).unwrap_or(0);
+    let tree = stats.get("treeMsTotal").and_then(Value::as_u64).unwrap_or(0);
+    let mut out = format!("Computer Use stats (pid {pid}, {calls} helper calls)\n");
+
+    if let Some(by_method) = stats.get("byMethod").and_then(Value::as_object) {
+        if !by_method.is_empty() {
+            let list = by_method
+                .iter()
+                .map(|(method, count)| format!("{method}={}", count.as_u64().unwrap_or(0)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("by method: {list}\n"));
+        }
+    }
+
+    out.push_str(&format!("helper time: capture {capture}ms, tree {tree}ms\n"));
+
+    if let Some(last) = stats.get("last") {
+        if !last.is_null() {
+            out.push_str(&format!(
+                "last call: {} {}ms (capture {}ms, tree {}ms, response {}B)\n",
+                last.get("method").and_then(Value::as_str).unwrap_or("?"),
+                last.get("totalMs").and_then(Value::as_u64).unwrap_or(0),
+                last.get("captureMs").and_then(Value::as_u64).unwrap_or(0),
+                last.get("treeMs").and_then(Value::as_u64).unwrap_or(0),
+                last.get("responseBytes").and_then(Value::as_u64).unwrap_or(0),
+            ));
+        }
+    }
+
+    out.push_str(&format!(
+        "last screenshot: visualChange={:?}, skipped={}\n",
+        mcp.last_visual_change, mcp.last_image_skipped
+    ));
+    out.push_str(&format!(
+        "saved: {} tree dedupes ({} chars), {} screenshots skipped (~{} tokens)\n",
+        mcp.tree_dedupes, mcp.tree_chars_saved, mcp.image_skips, mcp.image_tokens_saved
+    ));
+    out
+}
+
+fn find_text(found: &Value) -> String {    let window = found.get("window").cloned().unwrap_or_else(|| json!({}));
     let window_id = window.get("id").and_then(Value::as_i64).unwrap_or(-1);
     let query = found.get("query").and_then(Value::as_str).unwrap_or("");
     let total = found.get("total_nodes").and_then(Value::as_u64).unwrap_or(0);
@@ -987,6 +1051,13 @@ fn tool_specs() -> Vec<Value> {
             }),
         ),
         tool(
+            "stats",
+            "Return counters for this session: helper calls by method, capture and tree time, \
+             and how much the tree/image deduplication saved. Useful to see where the time and \
+             tokens actually go.",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        ),
+        tool(
             "launch_app",
             "Launch or focus an app and return its window. Accepts a process id such as \
              `process:notepad.exe`, a friendly name such as `notepad`, a `shell:AppsFolder\\...` \
@@ -1140,4 +1211,7 @@ mod tests {
         assert!(text.contains("[ID: 0]"));
     }
 }
+
+
+
 
