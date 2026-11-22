@@ -20,17 +20,21 @@ const INSTRUCTIONS: &str = "\
 Computer Use drives the local Windows desktop. Typical workflow:
 1. Call computer_use_list_windows to find a target window id.
 2. Call computer_use_get_window_state with that id. It returns a screenshot plus an \
-accessibility tree. Coordinates you pass to click/scroll/drag are relative to that \
-screenshot (0,0 is its top-left corner). Elements in the tree carry [ID: n]; prefer \
-element_index over pixel coordinates when an element is listed.
-3. Act with click, type_text, press_key, scroll, drag, set_value, or \
+accessibility tree; coordinates are relative to that screenshot (0,0 is its top-left corner). \
+Elements carry a bracketed index such as [42]; pass 42 as element_index. Prefer it over pixel \
+coordinates when the element appears in the tree.
+3. Ask for the cheapest detail that answers your question: detail='screenshot' to look at the \
+screen, detail='tree' to locate an element, detail='both' for a full inspection. The tree omits \
+offscreen and purely structural nodes by default and is deduplicated per window.
+4. Act with click, type_text, press_key, scroll, drag, set_value, or \
 perform_secondary_action. Then call get_window_state again to verify the result.
-4. Use activate_window if a window is minimized and cannot be captured. \
-launch_app opens an app (a process name such as notepad, a shell:AppsFolder id, or a path).
-5. desktop_screenshot and the desktop_* tools address the whole screen; their coordinates \
-are relative to that screenshot as well.
-Prefer one action at a time and re-read state instead of guessing. The user can stop \
-Computer Use at any time by pressing the physical Escape key.";
+5. Use activate_window if a window is minimized and cannot be captured. launch_app opens an app \
+(a process name such as notepad, a shell:AppsFolder id, or a path) and reports ready=true once \
+the window can accept input.
+6. desktop_screenshot and the desktop_* tools address the whole screen; their coordinates are \
+relative to that screenshot as well.
+Prefer one action at a time and re-read state instead of guessing. The user can stop Computer \
+Use at any time by pressing the physical Escape key.";
 
 pub fn serve() -> Result<(), String> {
     let mut app = App::new();
