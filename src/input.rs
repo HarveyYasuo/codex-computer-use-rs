@@ -1,7 +1,11 @@
 //! Synthetic input: cursor movement, clicks, wheel, drag, key chords, text.
 //!
-//! Uses `SetCursorPos` + `SendInput`, matching the shipped helper's observed
-//! `SendInput sent N events; GetLastError=` logging path.
+//! Uses `SendInput` for every event, including absolute cursor moves. Moves go
+//! through `SendInput` rather than `SetCursorPos` because only injected input
+//! produces the `WM_MOUSEMOVE` stream applications need while a button is held
+//! down; `SetCursorPos` repositions the pointer but the app only sees the
+//! button-down and button-up positions, which turns any multi-point stroke into
+//! a single straight line (or a dot when the path is closed).
 
 use std::thread;
 use std::time::Duration;
@@ -9,12 +13,12 @@ use std::time::Duration;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEINPUT, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, VIRTUAL_KEY,
-    MOUSE_EVENT_FLAGS,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEINPUT, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, VIRTUAL_KEY, MOUSE_EVENT_FLAGS,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SetCursorPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
 
 use crate::keys::{parse_chord, Chord};
 
@@ -120,10 +124,38 @@ pub fn clamp_to_virtual_screen(x: i32, y: i32) -> POINT {
     }
 }
 
+/// Absolute pointer move encoded for the current virtual desktop.
+fn mouse_move_input(x: i32, y: i32) -> INPUT {
+    let (ox, oy, width, height) = virtual_screen();
+    let span_x = (width - 1).max(1) as f64;
+    let span_y = (height - 1).max(1) as f64;
+    let nx = (((x - ox) as f64 / span_x) * 65535.0).round() as i32;
+    let ny = (((y - oy) as f64 / span_y) * 65535.0).round() as i32;
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: nx,
+                dy: ny,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+/// Move the pointer with injected input so the target window receives a real
+/// `WM_MOUSEMOVE` stream (required by drawing apps while a button is held).
 pub fn move_to(x: i32, y: i32) -> Result<(), String> {
     let point = clamp_to_virtual_screen(x, y);
-    unsafe { SetCursorPos(point.x, point.y) }
-        .map_err(|e| format!("SetCursorPos({}, {}) failed: {e}", point.x, point.y))
+    send(&[mouse_move_input(point.x, point.y)]).map_err(|e| {
+        format!(
+            "moving the cursor to ({}, {}) failed: {e}",
+            point.x, point.y
+        )
+    })
 }
 
 pub fn click_at(x: i32, y: i32, button: MouseButton, count: u32) -> Result<(), String> {
@@ -227,14 +259,42 @@ pub fn drag(from: (i32, i32), to: (i32, i32), duration_ms: u64) -> Result<(), St
 
 /// Draw one continuous stroke through every point: mouse down, interpolated
 /// moves, mouse up. Replaces chaining dozens of `drag` calls.
-pub fn drag_path(points: &[(i32, i32)], duration_ms: u64) -> Result<(), String> {
+pub fn drag_path(points: &[(i32, i32)], duration_ms: u64) -> Result<(usize, u64), String> {
+    let samples = plan_stroke(points, duration_ms)?;
+    let duration_ms = duration_ms.clamp(80, 5_000);
+    let moves = samples.len().saturating_sub(1);
+    let per_step = (duration_ms as f64 / moves.max(1) as f64).clamp(0.5, 20.0);
+
+    move_to(samples[0].0, samples[0].1)?;
+    thread::sleep(Duration::from_millis(15));
+    send(&[mouse_input(MOUSEEVENTF_LEFTDOWN, 0)])?;
+    thread::sleep(Duration::from_millis(12));
+
+    let started = std::time::Instant::now();
+    for (x, y) in &samples[1..] {
+        move_to(*x, *y)?;
+        thread::sleep(Duration::from_secs_f64(per_step / 1000.0));
+    }
+
+    thread::sleep(Duration::from_millis(25));
+    send(&[mouse_input(MOUSEEVENTF_LEFTUP, 0)])?;
+    Ok((moves, started.elapsed().as_millis() as u64))
+}
+
+/// Interpolate a path every ~5 px, keeping the number of moves bounded by the
+/// requested duration so a huge point list cannot turn into a multi-minute
+/// stroke. Pure (no input) so the geometry is testable.
+pub(crate) fn plan_stroke(
+    points: &[(i32, i32)],
+    duration_ms: u64,
+) -> Result<Vec<(i32, i32)>, String> {
     if points.len() < 2 {
         return Err("a path needs at least two points".to_string());
     }
     let duration_ms = duration_ms.clamp(80, 5_000);
 
-    // Plan the interpolation so the whole stroke fits the requested duration.
-    let mut plan: Vec<(i32, i32, i32, i32, u32)> = Vec::new(); // x0, y0, dx, dy, steps
+    // One entry per segment: x0, y0, dx, dy, steps.
+    let mut plan: Vec<(i32, i32, i32, i32, u32)> = Vec::with_capacity(points.len() - 1);
     let mut total_steps = 0u32;
     for pair in points.windows(2) {
         let (x0, y0) = pair[0];
@@ -244,26 +304,70 @@ pub fn drag_path(points: &[(i32, i32)], duration_ms: u64) -> Result<(), String> 
         plan.push((x0, y0, x1 - x0, y1 - y0, steps));
         total_steps += steps;
     }
-    let per_step = (duration_ms as f64 / total_steps.max(1) as f64).clamp(1.0, 20.0);
 
-    move_to(points[0].0, points[0].1)?;
-    thread::sleep(Duration::from_millis(15));
-    send(&[mouse_input(MOUSEEVENTF_LEFTDOWN, 0)])?;
-    thread::sleep(Duration::from_millis(12));
-
-    for (x0, y0, dx, dy, steps) in plan {
-        for step in 1..=steps {
-            let t = step as f64 / steps as f64;
-            move_to(
-                x0 + (dx as f64 * t).round() as i32,
-                y0 + (dy as f64 * t).round() as i32,
-            )?;
-            thread::sleep(Duration::from_secs_f64(per_step / 1000.0));
+    // The stroke cannot be denser than one move per millisecond of budget.
+    let max_steps = duration_ms as u32;
+    if total_steps > max_steps {
+        let factor = max_steps as f64 / total_steps as f64;
+        for segment in &mut plan {
+            segment.4 = ((segment.4 as f64 * factor).round() as u32).max(1);
         }
     }
 
-    thread::sleep(Duration::from_millis(25));
-    send(&[mouse_input(MOUSEEVENTF_LEFTUP, 0)])
+    let mut samples = Vec::with_capacity(total_steps as usize + 1);
+    samples.push(points[0]);
+    for (x0, y0, dx, dy, steps) in plan {
+        for step in 1..=steps {
+            let t = step as f64 / steps as f64;
+            samples.push((
+                x0 + (dx as f64 * t).round() as i32,
+                y0 + (dy as f64 * t).round() as i32,
+            ));
+        }
+    }
+    Ok(samples)
+}
+
+#[cfg(test)]
+mod stroke_tests {
+    use super::plan_stroke;
+
+    #[test]
+    fn interpolation_starts_and_ends_on_the_requested_points() {
+        let points = [(100, 100), (300, 100), (300, 400)];
+        let samples = plan_stroke(&points, 400).unwrap();
+        assert_eq!(samples.first().copied(), Some((100, 100)));
+        assert_eq!(samples.last().copied(), Some((300, 400)));
+        assert!(samples.contains(&(300, 100)) || samples.iter().any(|p| p.0 == 300));
+    }
+
+    #[test]
+    fn a_single_segment_is_sampled_densely_enough() {
+        let samples = plan_stroke(&[(0, 0), (100, 0)], 400).unwrap();
+        assert!(samples.len() >= 20, "{} samples", samples.len());
+        assert!(samples.iter().all(|(_, y)| *y == 0));
+        assert_eq!(samples.last().copied(), Some((100, 0)));
+    }
+
+    #[test]
+    fn huge_paths_stay_within_the_time_budget() {
+        let mut points = Vec::new();
+        for i in 0..2_000 {
+            points.push((i as i32, if i % 2 == 0 { 0 } else { 40 }));
+        }
+        let samples = plan_stroke(&points, 500).unwrap();
+        assert!(
+            samples.len() <= 500 + points.len(),
+            "{} samples for a 500 ms budget",
+            samples.len()
+        );
+        assert_eq!(samples.last().copied(), Some((1999, 40)));
+    }
+
+    #[test]
+    fn a_path_needs_two_points() {
+        assert!(plan_stroke(&[(1, 1)], 100).is_err());
+    }
 }
 
 pub fn send_chord(chord: &Chord) -> Result<(), String> {

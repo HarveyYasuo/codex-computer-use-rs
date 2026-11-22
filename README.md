@@ -227,6 +227,9 @@ Notes:
 - `computer_use_stats` reports helper calls by method, total capture/tree time,
   the last call's breakdown and how much dedupe saved, which makes it easy to
   separate model latency from tool latency.
+- `drag_path` samples one stroke every ~5 px, spreads those moves over
+  `duration_ms` and reports the move count and real elapsed time. A circle is a
+  single call with ~240 pointer moves instead of two dozen `drag` calls.
 - Tool calls are the user's consent: the MCP layer auto-approves the single
   approval prompt the helper raises for `launch_app` and computer audio.
 - `codemode: false` is recommended so OpenCode passes screenshots to the model
@@ -277,6 +280,14 @@ Notes:
   scroll down/right as documented; `window2.scroll` takes pixel deltas while
   `desktop_scroll` takes wheel units (`120` = one notch). Desktop coordinates
   are screenshot-relative and offset by the virtual-screen origin.
+- Every pointer move is injected with `SendInput` (absolute, virtual desktop)
+  rather than `SetCursorPos`. Only injected input reaches the target as a
+  `WM_MOUSEMOVE` stream while a button is held: with `SetCursorPos` a drawing
+  app only saw the button-down and button-up coordinates, so any multi-point
+  stroke collapsed to a straight line between them, or to a dot when the path
+  was closed. Moves also stay correct after a window is moved (the screenshot
+  origin is shifted by the delta) and are refused after a resize until the
+  client takes a fresh screenshot.
 - **Overlay** recreates the status pill and synthetic-cursor halo with
   Direct2D/DirectWrite on layered, click-through, no-activate windows, and
   excludes them from captures. The pill stays up for 20 s after the last

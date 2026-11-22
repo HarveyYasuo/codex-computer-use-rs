@@ -36,6 +36,12 @@ struct Shot {
     height: i32,
     /// Source pixels per image pixel (1.0 when the capture is not downscaled).
     scale: f64,
+    /// Window frame geometry when the capture was taken, so a moved window can
+    /// still be addressed and a resized one is rejected instead of misplaced.
+    frame_left: i32,
+    frame_top: i32,
+    frame_width: i32,
+    frame_height: i32,
 }
 
 pub(crate) struct App {
@@ -707,6 +713,10 @@ impl App {
                 width: capture.width,
                 height: capture.height,
                 scale: capture.scale(),
+                frame_left: window.rect.left,
+                frame_top: window.rect.top,
+                frame_width: window.rect.right - window.rect.left,
+                frame_height: window.rect.bottom - window.rect.top,
             };
             screenshots.push(Screenshot {
                 id: shot.id.clone(),
@@ -778,7 +788,25 @@ impl App {
                         ));
                     }
                 }
-                (shot.origin_x, shot.origin_y, shot.width, shot.height, shot.scale)
+                let frame_width = window.rect.right - window.rect.left;
+                let frame_height = window.rect.bottom - window.rect.top;
+                if frame_width != shot.frame_width || frame_height != shot.frame_height {
+                    return Err(format!(
+                        "the window was resized since the screenshot ({}x{} -> {}x{}); take a new screenshot before using coordinates",
+                        shot.frame_width, shot.frame_height, frame_width, frame_height
+                    ));
+                }
+                // The capture is centred in the frame, so a moved window shifts
+                // the origin by the same delta.
+                let dx = window.rect.left - shot.frame_left;
+                let dy = window.rect.top - shot.frame_top;
+                (
+                    shot.origin_x + dx,
+                    shot.origin_y + dy,
+                    shot.width,
+                    shot.height,
+                    shot.scale,
+                )
             }
             None => (
                 window.rect.left,
@@ -1049,8 +1077,13 @@ impl App {
         }
 
         sys::activate(window.hwnd)?;
-        input::drag_path(&screen_points, duration_ms)?;
-        Ok(json!({ "points": screen_points.len(), "duration_ms": duration_ms }))
+        let (moves, elapsed_ms) = input::drag_path(&screen_points, duration_ms)?;
+        Ok(json!({
+            "points": screen_points.len(),
+            "moves": moves,
+            "duration_ms": duration_ms,
+            "elapsed_ms": elapsed_ms,
+        }))
     }
 
     fn launch_app(&mut self, params: &Value, meta: &Option<Value>) -> Result<Value, DispatchError> {

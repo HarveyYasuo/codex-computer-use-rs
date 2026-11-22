@@ -52,7 +52,8 @@ struct McpState {
     last_image_skipped: bool,
 }
 
-pub fn serve() -> Result<(), String> {    let mut app = App::new();
+pub fn serve() -> Result<(), String> {
+    let mut app = App::new();
     let mut state = McpState::default();
     let stdin = std::io::stdin();
     let mut reader = BufReader::new(stdin.lock());
@@ -425,8 +426,10 @@ fn dispatch_tool(app: &mut App, mcp: &mut McpState, name: &str, args: &Value) ->
                 }),
             )?;
             let count = result.get("points").and_then(Value::as_i64).unwrap_or(0);
+            let moves = result.get("moves").and_then(Value::as_i64).unwrap_or(0);
+            let elapsed = result.get("elapsed_ms").and_then(Value::as_i64).unwrap_or(0);
             Ok(vec![text(format!(
-                "drew one continuous stroke through {count} points in one call"
+                "drew one continuous stroke through {count} points ({moves} pointer moves) in {elapsed} ms"
             ))])
         }
         "set_value" => {
