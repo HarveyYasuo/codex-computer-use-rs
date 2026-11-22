@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use windows_numerics::Vector2;
+
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_GRADIENT_STOP,
@@ -151,6 +153,8 @@ fn run() -> Result<(), String> {
     let mut shown_at: Option<Instant> = None;
     let mut dismissed = false;
     let mut last_activity_seen = 0u64;
+    let mut frozen_time: Option<f32> = None;
+    let mut last_frame_key: Option<(u32, i32, i32, i32, u32)> = None;
     let hold = Duration::from_millis(hold_duration());
     let mut last_tick = Instant::now();
     let mut last_pulse = 0u64;
@@ -235,10 +239,39 @@ fn run() -> Result<(), String> {
         let pulse_age = if pulse_age < 0.45 { pulse_age } else { 1.0 };
 
         let time = now.duration_since(*EPOCH.get().unwrap()).as_secs_f32();
+        // Animate briefly after appearing, while fading and while a click
+        // ripple plays; afterwards keep the frame static and stop presenting.
+        let animating = (alpha - target).abs() > 0.0005
+            || shown_at
+                .map(|start| now.duration_since(start) < Duration::from_millis(2200))
+                .unwrap_or(false)
+            || pulse_age < 1.0;
+        let frame_time = if animating {
+            frozen_time = None;
+            time
+        } else {
+            *frozen_time.get_or_insert(time)
+        };
+
+        let mut cursor = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut cursor) };
+        let frame_key = (
+            (frame_time * 1000.0) as u32,
+            cursor.x,
+            cursor.y,
+            (alpha * 1000.0) as i32,
+            (pulse_age * 1000.0) as u32,
+        );
+        if !animating && last_frame_key == Some(frame_key) {
+            std::thread::sleep(Duration::from_millis(80));
+            continue;
+        }
+        last_frame_key = Some(frame_key);
+
         let work = work_area();
         let pill_x = work.left + ((work.right - work.left) - pill.width) / 2;
         let pill_y = work.top + (12.0 * scale) as i32;
-        gfx.draw_pill(&pill, time, alpha)?;
+        gfx.draw_pill(&pill, frame_time, alpha)?;
         pill.present(pill_x, pill_y)?;
         if debug() && !logged_frame {
             logged_frame = true;
@@ -250,15 +283,13 @@ fn run() -> Result<(), String> {
             );
         }
 
-        let mut cursor = POINT::default();
-        let _ = unsafe { GetCursorPos(&mut cursor) };
-        gfx.draw_halo(&halo, time, alpha, pulse_age)?;
+        gfx.draw_halo(&halo, frame_time, alpha, pulse_age)?;
         halo.present(
             cursor.x - halo.width / 2,
             cursor.y - halo.height / 2,
         )?;
 
-        std::thread::sleep(Duration::from_millis(16));
+        std::thread::sleep(Duration::from_millis(33));
     }
 }
 
@@ -310,6 +341,8 @@ struct Layer {
     memdc: HDC,
     bits: *mut u8,
     shown: bool,
+    solid: std::cell::RefCell<Option<windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush>>,
+    gradient: std::cell::RefCell<Option<windows::Win32::Graphics::Direct2D::ID2D1LinearGradientBrush>>,
 }
 
 impl Layer {
@@ -413,7 +446,50 @@ impl Layer {
             memdc,
             bits: bits as *mut u8,
             shown: false,
+            solid: std::cell::RefCell::new(None),
+            gradient: std::cell::RefCell::new(None),
         })
+    }
+
+    /// Reuse a single solid brush and just change its colour.
+    fn solid(&self, value: D2D1_COLOR_F) -> Option<windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush> {
+        let mut cache = self.solid.borrow_mut();
+        if cache.is_none() {
+            *cache = unsafe {
+                self.target
+                    .CreateSolidColorBrush(&color(0.0, 0.0, 0.0, 0.0), None)
+            }
+            .ok();
+        }
+        let brush = cache.as_ref()?;
+        unsafe { brush.SetColor(&value) };
+        Some(brush.clone())
+    }
+
+    /// A fixed blue gradient reused across frames; only its endpoints and
+    /// opacity change.
+    fn gradient(&self) -> Option<windows::Win32::Graphics::Direct2D::ID2D1LinearGradientBrush> {
+        if let Some(brush) = self.gradient.borrow().as_ref() {
+            return Some(brush.clone());
+        }
+        let stops = [
+            D2D1_GRADIENT_STOP { position: 0.0, color: color(0.137, 0.286, 0.757, 0.96) },
+            D2D1_GRADIENT_STOP { position: 0.30, color: color(0.231, 0.510, 0.965, 0.98) },
+            D2D1_GRADIENT_STOP { position: 0.55, color: color(0.376, 0.647, 1.0, 0.98) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: color(0.137, 0.286, 0.757, 0.96) },
+        ];
+        let collection = unsafe {
+            self.target
+                .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+        }
+        .ok()?;
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: windows_numerics::Vector2 { X: 0.0, Y: 0.0 },
+            endPoint: windows_numerics::Vector2 { X: 1.0, Y: 0.0 },
+        };
+        let brush = unsafe { self.target.CreateLinearGradientBrush(&props, None, &collection) }.ok()?;
+        *self.gradient.borrow_mut() = Some(brush.clone());
+        Some(brush)
     }
 
     fn draw(&self, paint: impl FnOnce(&ID2D1RenderTarget)) {
@@ -548,7 +624,6 @@ impl Drop for Layer {
 
 struct Gfx {
     d2d: ID2D1Factory,
-    dwrite: IDWriteFactory,
     title: IDWriteTextFormat,
     hint: IDWriteTextFormat,
     title_text: Vec<u16>,
@@ -556,6 +631,7 @@ struct Gfx {
     scale: f32,
     pill_width: f32,
     pill_height: f32,
+    title_width: f32,
 }
 
 impl Gfx {
@@ -611,7 +687,6 @@ impl Gfx {
         let pill_width = pill_width.max(240.0);
         Ok(Self {
             d2d,
-            dwrite,
             title,
             hint,
             title_text,
@@ -619,16 +694,14 @@ impl Gfx {
             scale,
             pill_width,
             pill_height: PILL_HEIGHT,
+            title_width,
         })
     }
 
     fn draw_pill(&self, layer: &Layer, time: f32, alpha: f32) -> Result<(), String> {
         let w = layer.width as f32 / self.scale;
         let h = layer.height as f32 / self.scale;
-        let device = DeviceInfo {
-            dpi: 96.0 * self.scale,
-            scale: self.scale,
-        };
+        let dpi = 96.0 * self.scale;
         let pill = D2D_RECT_F {
             left: GLOW,
             top: GLOW,
@@ -636,126 +709,75 @@ impl Gfx {
             bottom: h - GLOW,
         };
         let radius = (pill.bottom - pill.top) / 2.0;
+        let baseline = (pill.top + pill.bottom) / 2.0;
 
         layer.draw(|target| {
-            unsafe {
-                target.SetDpi(device.dpi, device.dpi);
-            }
-            // Soft glow behind the pill.
+            unsafe { target.SetDpi(dpi, dpi) };
+
+            // Soft glow behind the pill: three concentric fills, no geometry objects.
             for step in (1..=3).rev() {
                 let spread = step as f32 * 2.4;
-                let glow_rect = D2D_RECT_F {
-                    left: pill.left - spread,
-                    top: pill.top - spread,
-                    right: pill.right + spread,
-                    bottom: pill.bottom + spread,
+                let glow = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: pill.left - spread,
+                        top: pill.top - spread,
+                        right: pill.right + spread,
+                        bottom: pill.bottom + spread,
+                    },
+                    radiusX: radius + spread,
+                    radiusY: radius + spread,
                 };
-                let geometry = unsafe {
-                    self.d2d.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
-                        rect: glow_rect,
-                        radiusX: radius + spread,
-                        radiusY: radius + spread,
-                    })
-                };
-                if let Ok(geometry) = geometry {
-                    let brush = unsafe {
-                        target.CreateSolidColorBrush(
-                            &color(0.231, 0.510, 0.965, 0.055 * alpha / step as f32),
-                            None,
-                        )
-                    };
-                    if let Ok(brush) = brush {
-                        unsafe { target.FillGeometry(&geometry, &brush, None) };
-                    }
+                if let Some(brush) =
+                    layer.solid(color(0.231, 0.510, 0.965, 0.055 * alpha / step as f32))
+                {
+                    unsafe { target.FillRoundedRectangle(&glow, &brush) };
                 }
             }
 
-            let geometry = unsafe {
-                self.d2d.CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
-                    rect: pill,
-                    radiusX: radius,
-                    radiusY: radius,
-                })
-            };
-            let Ok(geometry) = geometry else { return };
-
-            // Animated blue gradient.
-            let band = 0.18 + 0.18 * (time * 1.1).sin();
-            let stops = [
-                D2D1_GRADIENT_STOP { position: 0.0, color: color(0.137, 0.286, 0.757, 0.96 * alpha) },
-                D2D1_GRADIENT_STOP { position: band, color: color(0.231, 0.510, 0.965, 0.98 * alpha) },
-                D2D1_GRADIENT_STOP {
-                    position: (band + 0.22).min(0.96),
-                    color: color(0.376, 0.647, 1.0, 0.98 * alpha),
-                },
-                D2D1_GRADIENT_STOP { position: 1.0, color: color(0.137, 0.286, 0.757, 0.96 * alpha) },
-            ];
-            if let Ok(collection) = unsafe {
-                target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
-            } {
-                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                    startPoint: windows_numerics::Vector2 { X: pill.left, Y: 0.0 },
-                    endPoint: windows_numerics::Vector2 { X: pill.right, Y: 0.0 },
-                };
-                if let Ok(brush) = unsafe {
-                    target.CreateLinearGradientBrush(&props, None, &collection)
-                } {
-                    unsafe { target.FillGeometry(&geometry, &brush, None) };
+            // Animated blue gradient: one cached brush, moved and faded.
+            let band = 0.5 + 0.22 * (time * 1.1).sin();
+            if let Some(brush) = layer.gradient() {
+                let width = pill.right - pill.left;
+                let start = pill.left + (band - 0.5) * width * 0.5;
+                unsafe {
+                    let _ = brush.SetStartPoint(windows_numerics::Vector2 { X: start, Y: baseline });
+                    let _ = brush.SetEndPoint(windows_numerics::Vector2 {
+                        X: start + width,
+                        Y: baseline,
+                    });
+                    let _ = brush.SetOpacity(alpha);
                 }
+                let rounded = D2D1_ROUNDED_RECT { rect: pill, radiusX: radius, radiusY: radius };
+                unsafe { target.FillRoundedRectangle(&rounded, &brush) };
             }
 
-            // Hairline border.
-            let border = unsafe {
-                target.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 0.22 * alpha), None)
-            };
-            if let Ok(border) = border {
-                unsafe { target.DrawGeometry(&geometry, &border, 1.0, None) };
+            let rounded = D2D1_ROUNDED_RECT { rect: pill, radiusX: radius, radiusY: radius };
+            if let Some(brush) = layer.solid(color(1.0, 1.0, 1.0, 0.22 * alpha)) {
+                unsafe { target.DrawRoundedRectangle(&rounded, &brush, 1.0, None) };
             }
 
-            let baseline = (pill.top + pill.bottom) / 2.0;
             let mut x = pill.left + 15.0;
 
             // Pulsing status dot.
             let pulse = 0.5 + 0.5 * (time * 3.2).sin();
-            let dot = unsafe {
-                target.CreateSolidColorBrush(
-                    &color(0.749, 0.859, 1.0, (0.55 + 0.4 * pulse) * alpha),
-                    None,
-                )
-            };
-            if let Ok(dot) = dot {
-                let halo = unsafe {
-                    target.CreateSolidColorBrush(&color(0.749, 0.859, 1.0, 0.18 * alpha), None)
-                };
-                if let Ok(halo) = halo {
-                    unsafe {
-                        target.FillEllipse(
-                            &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
-                                point: windows_numerics::Vector2 { X: x + 4.0, Y: baseline },
-                                radiusX: 7.0 + pulse * 1.5,
-                                radiusY: 7.0 + pulse * 1.5,
-                            },
-                            &halo,
-                        );
-                    }
-                }
+            if let Some(brush) = layer.solid(color(0.749, 0.859, 1.0, 0.18 * alpha)) {
                 unsafe {
                     target.FillEllipse(
-                        &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
-                            point: windows_numerics::Vector2 { X: x + 4.0, Y: baseline },
-                            radiusX: 4.0,
-                            radiusY: 4.0,
-                        },
-                        &dot,
-                    );
-                }
+                        &ellipse(Vector2 { X: x + 4.0, Y: baseline }, 7.0 + pulse * 1.5),
+                        &brush,
+                    )
+                };
+            }
+            if let Some(brush) =
+                layer.solid(color(0.749, 0.859, 1.0, (0.55 + 0.4 * pulse) * alpha))
+            {
+                unsafe {
+                    target.FillEllipse(&ellipse(Vector2 { X: x + 4.0, Y: baseline }, 4.0), &brush)
+                };
             }
             x += 8.0 + 9.0;
 
-            let text_brush = unsafe {
-                target.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 0.97 * alpha), None)
-            };
-            if let Ok(text_brush) = text_brush {
+            if let Some(brush) = layer.solid(color(1.0, 1.0, 1.0, 0.97 * alpha)) {
                 let rect = D2D_RECT_F {
                     left: x,
                     top: baseline - 10.0,
@@ -767,34 +789,26 @@ impl Gfx {
                         &self.title_text,
                         &self.title,
                         &rect,
-                        &text_brush,
+                        &brush,
                         D2D1_DRAW_TEXT_OPTIONS_NONE,
                         DWRITE_MEASURING_MODE_NATURAL,
-                    );
-                }
+                    )
+                };
             }
+            x += self.title_width + 13.0;
 
-            let title_width = measure(&self.dwrite, &self.title, &self.title_text).unwrap_or(0.0);
-            x += title_width + 13.0;
-
-            let separator = unsafe {
-                target.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 0.35 * alpha), None)
-            };
-            if let Ok(separator) = separator {
+            if let Some(brush) = layer.solid(color(1.0, 1.0, 1.0, 0.35 * alpha)) {
                 let rect = D2D_RECT_F {
                     left: x,
                     top: baseline - 7.0,
                     right: x + 1.0,
                     bottom: baseline + 7.0,
                 };
-                unsafe { target.FillRectangle(&rect, &separator) };
+                unsafe { target.FillRectangle(&rect, &brush) };
             }
             x += 1.0 + 12.0;
 
-            let hint_brush = unsafe {
-                target.CreateSolidColorBrush(&color(1.0, 1.0, 1.0, 0.74 * alpha), None)
-            };
-            if let Ok(hint_brush) = hint_brush {
+            if let Some(brush) = layer.solid(color(1.0, 1.0, 1.0, 0.74 * alpha)) {
                 let rect = D2D_RECT_F {
                     left: x,
                     top: baseline - 9.0,
@@ -806,78 +820,42 @@ impl Gfx {
                         &self.hint_text,
                         &self.hint,
                         &rect,
-                        &hint_brush,
+                        &brush,
                         D2D1_DRAW_TEXT_OPTIONS_NONE,
                         DWRITE_MEASURING_MODE_NATURAL,
-                    );
-                }
+                    )
+                };
             }
         });
         Ok(())
     }
 
-    fn draw_halo(&self, layer: &Layer, time: f32, alpha: f32, pulse_age: f32) -> Result<(), String> {
+    fn draw_halo(&self, layer: &Layer, _time: f32, alpha: f32, pulse_age: f32) -> Result<(), String> {
         let w = layer.width as f32 / self.scale;
         let h = layer.height as f32 / self.scale;
-        let center = windows_numerics::Vector2 { X: w / 2.0, Y: h / 2.0 };
+        let center = Vector2 { X: w / 2.0, Y: h / 2.0 };
         let dpi = 96.0 * self.scale;
         layer.draw(|target| {
-            unsafe {
-                target.SetDpi(dpi, dpi);
+            unsafe { target.SetDpi(dpi, dpi) };
+            if let Some(brush) = layer.solid(color(0.231, 0.510, 0.965, 0.20 * alpha)) {
+                unsafe { target.FillEllipse(&ellipse(center, 16.0), &brush) };
             }
-            let ring = unsafe {
-                target.CreateSolidColorBrush(&color(0.376, 0.647, 1.0, 0.95 * alpha), None)
-            };
-            let glow = unsafe {
-                target.CreateSolidColorBrush(&color(0.231, 0.510, 0.965, 0.20 * alpha), None)
-            };
-            if let Ok(glow) = glow {
-                unsafe {
-                    target.FillEllipse(
-                        &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
-                            point: center,
-                            radiusX: 16.0,
-                            radiusY: 16.0,
-                        },
-                        &glow,
-                    );
-                }
-            }
-            if let Ok(ring) = ring {
-                let ellipse = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
-                    point: center,
-                    radiusX: 15.0,
-                    radiusY: 15.0,
-                };
-                if let Ok(geometry) = unsafe { self.d2d.CreateEllipseGeometry(&ellipse) } {
-                    unsafe { target.DrawGeometry(&geometry, &ring, 2.4, None) };
-                }
+            if let Some(brush) = layer.solid(color(0.376, 0.647, 1.0, 0.95 * alpha)) {
+                unsafe { target.DrawEllipse(&ellipse(center, 15.0), &brush, 2.4, None) };
             }
             if pulse_age < 0.45 {
                 let t = (pulse_age / 0.45).clamp(0.0, 1.0);
-                let radius = 16.0 + 14.0 * t;
-                let ring_alpha = (1.0 - t) * 0.7 * alpha;
-                if let Ok(brush) = unsafe { target.CreateSolidColorBrush(&color(0.376, 0.647, 1.0, ring_alpha), None) } {
-                    let ellipse = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
-                        point: center,
-                        radiusX: radius,
-                        radiusY: radius,
+                if let Some(brush) =
+                    layer.solid(color(0.376, 0.647, 1.0, (1.0 - t) * 0.7 * alpha))
+                {
+                    unsafe {
+                        target.DrawEllipse(&ellipse(center, 16.0 + 14.0 * t), &brush, 2.0, None)
                     };
-                    if let Ok(geometry) = unsafe { self.d2d.CreateEllipseGeometry(&ellipse) } {
-                        unsafe { target.DrawGeometry(&geometry, &brush, 2.0, None) };
-                    }
                 }
             }
-            let _ = time;
         });
         Ok(())
     }
-}
-
-struct DeviceInfo {
-    dpi: f32,
-    #[allow(dead_code)]
-    scale: f32,
 }
 
 fn measure(factory: &IDWriteFactory, format: &IDWriteTextFormat, text: &[u16]) -> Result<f32, String> {
@@ -893,8 +871,17 @@ fn color(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
 }
 
+fn ellipse(center: Vector2, radius: f32) -> windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+    windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+        point: center,
+        radiusX: radius,
+        radiusY: radius,
+    }
+}
+
 /// Keep the keyboard-state import referenced for future interrupt integration.
 #[allow(dead_code)]
 fn _escape_is_down() -> bool {
     unsafe { (GetAsyncKeyState(0x1B) as u16 & 0x8000) != 0 }
 }
+
