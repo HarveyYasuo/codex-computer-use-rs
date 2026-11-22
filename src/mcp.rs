@@ -672,10 +672,15 @@ fn stats_text(helper: &Value, mcp: &McpState) -> String {
         }
     }
 
-    out.push_str(&format!(
-        "last screenshot: visualChange={:?}, skipped={}\n",
-        mcp.last_visual_change, mcp.last_image_skipped
-    ));
+    if let Some(change) = mcp.last_visual_change {
+        out.push_str(&format!(
+            "last screenshot: {:.1}% visual change, skipped={}\n",
+            change * 100.0,
+            mcp.last_image_skipped
+        ));
+    } else {
+        out.push_str("last screenshot: none captured yet\n");
+    }
     out.push_str(&format!(
         "saved: {} tree dedupes ({} chars), {} screenshots skipped (~{} tokens)\n",
         mcp.tree_dedupes, mcp.tree_chars_saved, mcp.image_skips, mcp.image_tokens_saved
