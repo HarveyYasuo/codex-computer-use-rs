@@ -28,8 +28,10 @@ detail='screenshot' to look at the screen, detail='tree' to explore, or detail='
 omits offscreen and purely structural nodes by default and is deduplicated per window; a \
 screenshot is omitted too when neither the tree nor the pixels changed (send force=true to get a \
 fresh one).
-4. Act with click, type_text, press_key, scroll, drag, set_value, or \
-perform_secondary_action. Then call get_window_state again to verify the result.
+4. Act with click, type_text, press_key, scroll, drag, drag_path, set_value, or \
+perform_secondary_action. Use drag_path for any multi-point stroke (a circle, a signature, an \
+arrow): one call with 16-40 points is far cheaper than chaining drag calls. Then call \
+get_window_state again to verify the result.
 5. Use activate_window if a window is minimized and cannot be captured. launch_app opens an app \
 (a process name such as notepad, a shell:AppsFolder id, or a path) and reports ready=true once \
 the window can accept input.
@@ -400,6 +402,31 @@ fn dispatch_tool(app: &mut App, mcp: &mut McpState, name: &str, args: &Value) ->
             )?;
             Ok(vec![text(format!(
                 "dragged from ({from_x:.0}, {from_y:.0}) to ({to_x:.0}, {to_y:.0})"
+            ))])
+        }
+        "drag_path" => {
+            let window_id = window_id_arg(args)?;
+            let points = args
+                .get("points")
+                .cloned()
+                .ok_or_else(|| "points is required and must be an array of [x, y] pairs".to_string())?;
+            let duration = args
+                .get("duration_ms")
+                .and_then(Value::as_i64)
+                .unwrap_or(400)
+                .clamp(80, 5_000);
+            let result = call_helper(
+                app,
+                "drag_path",
+                &json!({
+                    "window": { "id": window_id },
+                    "points": points,
+                    "duration_ms": duration,
+                }),
+            )?;
+            let count = result.get("points").and_then(Value::as_i64).unwrap_or(0);
+            Ok(vec![text(format!(
+                "drew one continuous stroke through {count} points in one call"
             ))])
         }
         "set_value" => {
@@ -1022,6 +1049,38 @@ fn tool_specs() -> Vec<Value> {
                     "to_y": { "type": "number" }
                 },
                 "required": ["window_id", "from_x", "from_y", "to_x", "to_y"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "drag_path",
+            "Draw a continuous stroke in a single call: mouse down at the first point, move through \
+             every point with interpolation, mouse up. Use it instead of chaining drag calls for \
+             freehand drawing, signatures, arrows or circles; 16-40 points give a smooth curve.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "window_id": window_id,
+                    "points": {
+                        "type": "array",
+                        "items": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "minItems": 2,
+                            "maxItems": 2
+                        },
+                        "minItems": 2,
+                        "maxItems": 2000,
+                        "description": "Screenshot-relative [x, y] pairs, in order."
+                    },
+                    "duration_ms": {
+                        "type": "integer",
+                        "minimum": 80,
+                        "maximum": 5000,
+                        "description": "Total stroke duration. Defaults to 400."
+                    }
+                },
+                "required": ["window_id", "points"],
                 "additionalProperties": false
             }),
         ),

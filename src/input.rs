@@ -225,6 +225,47 @@ pub fn drag(from: (i32, i32), to: (i32, i32), duration_ms: u64) -> Result<(), St
     send(&[mouse_input(MOUSEEVENTF_LEFTUP, 0)])
 }
 
+/// Draw one continuous stroke through every point: mouse down, interpolated
+/// moves, mouse up. Replaces chaining dozens of `drag` calls.
+pub fn drag_path(points: &[(i32, i32)], duration_ms: u64) -> Result<(), String> {
+    if points.len() < 2 {
+        return Err("a path needs at least two points".to_string());
+    }
+    let duration_ms = duration_ms.clamp(80, 5_000);
+
+    // Plan the interpolation so the whole stroke fits the requested duration.
+    let mut plan: Vec<(i32, i32, i32, i32, u32)> = Vec::new(); // x0, y0, dx, dy, steps
+    let mut total_steps = 0u32;
+    for pair in points.windows(2) {
+        let (x0, y0) = pair[0];
+        let (x1, y1) = pair[1];
+        let distance = (((x1 - x0) as f64).powi(2) + ((y1 - y0) as f64).powi(2)).sqrt();
+        let steps = ((distance / 5.0).ceil() as u32).clamp(1, 60);
+        plan.push((x0, y0, x1 - x0, y1 - y0, steps));
+        total_steps += steps;
+    }
+    let per_step = (duration_ms as f64 / total_steps.max(1) as f64).clamp(1.0, 20.0);
+
+    move_to(points[0].0, points[0].1)?;
+    thread::sleep(Duration::from_millis(15));
+    send(&[mouse_input(MOUSEEVENTF_LEFTDOWN, 0)])?;
+    thread::sleep(Duration::from_millis(12));
+
+    for (x0, y0, dx, dy, steps) in plan {
+        for step in 1..=steps {
+            let t = step as f64 / steps as f64;
+            move_to(
+                x0 + (dx as f64 * t).round() as i32,
+                y0 + (dy as f64 * t).round() as i32,
+            )?;
+            thread::sleep(Duration::from_secs_f64(per_step / 1000.0));
+        }
+    }
+
+    thread::sleep(Duration::from_millis(25));
+    send(&[mouse_input(MOUSEEVENTF_LEFTUP, 0)])
+}
+
 pub fn send_chord(chord: &Chord) -> Result<(), String> {
     let mut down: Vec<INPUT> = Vec::with_capacity(chord.keys.len());
     for vk in &chord.keys {

@@ -326,6 +326,7 @@ fn dispatch_inner(
         "scroll" => app.scroll(params),
         "scroll_element" => app.scroll_element(params),
         "drag" => app.drag(params),
+        "drag_path" => app.drag_path(params),
         "type_text" => {
             let window = window_from_params(params)?;
             let text = req_str(params, "text")?;
@@ -1007,6 +1008,49 @@ impl App {
         let (ex, ey) = self.screen_point(&window, to_x, to_y, screenshot_id.as_deref(), "drag end")?;
         sys::activate(window.hwnd)?;
         unit(input::drag((sx, sy), (ex, ey), 200))
+    }
+
+    /// Draw one continuous stroke through a list of screenshot-relative points.
+    fn drag_path(&mut self, params: &Value) -> Result<Value, DispatchError> {
+        let window = window_from_params(params)?;
+        let raw = params
+            .get("points")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "points is required and must be an array of [x, y] pairs".to_string())?;
+        if raw.len() < 2 {
+            return Err("points must contain at least two [x, y] pairs".to_string().into());
+        }
+        if raw.len() > 2_000 {
+            return Err("points is limited to 2000 entries".to_string().into());
+        }
+        let duration_ms = arg_i64(params, "duration_ms").unwrap_or(400).clamp(80, 5_000) as u64;
+        let screenshot_id = arg_str(params, "screenshotId");
+
+        let mut screen_points = Vec::with_capacity(raw.len());
+        for point in raw {
+            let pair = point
+                .as_array()
+                .ok_or_else(|| "each point must be an [x, y] pair".to_string())?;
+            let x = pair
+                .first()
+                .and_then(Value::as_f64)
+                .ok_or_else(|| "each point needs an x coordinate".to_string())?;
+            let y = pair
+                .get(1)
+                .and_then(Value::as_f64)
+                .ok_or_else(|| "each point needs a y coordinate".to_string())?;
+            screen_points.push(self.screen_point(
+                &window,
+                x,
+                y,
+                screenshot_id.as_deref(),
+                "path point",
+            )?);
+        }
+
+        sys::activate(window.hwnd)?;
+        input::drag_path(&screen_points, duration_ms)?;
+        Ok(json!({ "points": screen_points.len(), "duration_ms": duration_ms }))
     }
 
     fn launch_app(&mut self, params: &Value, meta: &Option<Value>) -> Result<Value, DispatchError> {

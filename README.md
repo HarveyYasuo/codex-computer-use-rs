@@ -185,6 +185,7 @@ windows, read state, act, and verify.
 | `computer_use_type_text` | Type text (clipboard paste with fallback) |
 | `computer_use_press_key` | Key chords (`Control_L+a`, `Return`, …) |
 | `computer_use_scroll` / `computer_use_drag` | Pointer gestures |
+| `computer_use_drag_path` | One continuous multi-point stroke (drawing, signatures) |
 | `computer_use_set_value` | Set a UIA value directly |
 | `computer_use_perform_secondary_action` | Raise / scroll / expand / collapse |
 | `computer_use_launch_app` | Launch an app and return its window |
