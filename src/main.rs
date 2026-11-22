@@ -45,6 +45,7 @@ pub(crate) struct App {
     drag: Option<(String, input::MouseButton)>,
     desktop_origin: (i32, i32),
     desktop_scale: f64,
+    visual: std::collections::HashMap<i64, (i32, i32, Vec<u8>)>,
     should_exit: bool,
 }
 
@@ -57,6 +58,7 @@ impl App {
             drag: None,
             desktop_origin: (0, 0),
             desktop_scale: 1.0,
+            visual: std::collections::HashMap::new(),
             should_exit: false,
         }
     }
@@ -359,6 +361,7 @@ fn dispatch_inner(
                 let _ = recorder.stop();
             }
             app.shots.clear();
+            app.visual.clear();
             Ok(Value::Null)
         }
         "close" => {
@@ -643,6 +646,14 @@ impl App {
             );
             let (origin_x, origin_y) =
                 shot_origin(window.rect, capture.source_width, capture.source_height);
+            let visual_change = match self.visual.get(&window.id) {
+                Some((width, height, previous)) if *width == capture.width && *height == capture.height => {
+                    Some(capture::change_ratio(previous, &capture.signature))
+                }
+                _ => None,
+            };
+            self.visual
+                .insert(window.id, (capture.width, capture.height, capture.signature.clone()));
             let shot = Shot {
                 id: "screenshot-0".to_string(),
                 origin_x,
@@ -659,6 +670,7 @@ impl App {
                 origin_y: origin_y as i64,
                 width: capture.width as i64,
                 height: capture.height as i64,
+                visual_change,
             });
             self.shots.insert(window.id, shot);
         }
@@ -1091,4 +1103,5 @@ mod tests {
         assert_eq!(approved_apps(&meta), None);
     }
 }
+
 

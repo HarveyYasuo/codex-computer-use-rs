@@ -69,6 +69,10 @@ pub struct Screenshot {
     pub origin_y: i64,
     pub width: i64,
     pub height: i64,
+    /// Extension: fraction of thumbnail cells that changed since the previous
+    /// capture of this window. Ignored by the Codex client.
+    #[serde(rename = "visualChange", skip_serializing_if = "Option::is_none")]
+    pub visual_change: Option<f32>,
 }
 
 #[derive(Debug, Clone, Serialize)]

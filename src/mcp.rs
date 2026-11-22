@@ -26,7 +26,9 @@ coordinates when the element appears in the tree.
 3. If you know what you are looking for, call computer_use_find_elements with a couple of words; \
 it returns only the matching elements with their indices and screen centres. Otherwise ask for \
 detail='screenshot' to look at the screen, detail='tree' to explore, or detail='both'. The tree \
-omits offscreen and purely structural nodes by default and is deduplicated per window.
+omits offscreen and purely structural nodes by default and is deduplicated per window; a \
+screenshot is omitted too when neither the tree nor the pixels changed (send force=true to get a \
+fresh one).
 4. Act with click, type_text, press_key, scroll, drag, set_value, or \
 perform_secondary_action. Then call get_window_state again to verify the result.
 5. Use activate_window if a window is minimized and cannot be captured. launch_app opens an app \
@@ -172,6 +174,10 @@ fn dispatch_tool(
                 .get("dedupe")
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
+            let force = args
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let include_text = args
                 .get("include_text")
                 .and_then(Value::as_bool)
@@ -200,6 +206,7 @@ fn dispatch_tool(
                 }),
             )?;
             let mut blocks = Vec::new();
+            let mut tree_unchanged = false;
             if tree {
                 let tree_text = state
                     .get("accessibility")
@@ -214,6 +221,7 @@ fn dispatch_tool(
                 };
                 let previous = trees.insert(window_id, (hash, tree_text.len()));
                 let unchanged = dedupe && previous.map(|(old, _)| old) == Some(hash);
+                tree_unchanged = unchanged;
                 if unchanged {
                     blocks.push(text(format!(
                         "{}Accessibility tree unchanged since the previous snapshot ({} chars); the element ids from that snapshot are still valid. Send dedupe=false to get it again.",
@@ -230,7 +238,21 @@ fn dispatch_tool(
                 )));
             }
             if screenshot {
-                if let Some(url) = state
+                let visual_change = state
+                    .get("screenshots")
+                    .and_then(Value::as_array)
+                    .and_then(|shots| shots.first())
+                    .and_then(|shot| shot.get("visualChange"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0);
+                // Only skip a screenshot when the tree is also unchanged and the
+                // frame really is static; this is the "nothing happened" case.
+                if !force && tree && tree_unchanged && visual_change <= 0.02 {
+                    blocks.push(text(format!(
+                        "Screenshot unchanged since the previous snapshot ({:.1}% of tiles changed, below the 2% threshold); image omitted. Send force=true to capture it again.",
+                        visual_change * 100.0
+                    )));
+                } else if let Some(url) = state
                     .get("screenshots")
                     .and_then(Value::as_array)
                     .and_then(|shots| shots.first())
@@ -782,6 +804,10 @@ fn tool_specs() -> Vec<Value> {
                     "dedupe": {
                         "type": "boolean",
                         "description": "When the tree is identical to the previous snapshot of this window, return a one-line note instead of repeating it. Defaults to true."
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "description": "Always return a fresh screenshot. By default the image is omitted when both the tree and the pixels are unchanged since the previous snapshot of this window."
                     },
                     "max_dimension": {
                         "type": "integer",

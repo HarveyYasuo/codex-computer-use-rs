@@ -209,6 +209,12 @@ Notes:
 - Identical consecutive trees for the same window are replaced by a one-line
   note; the ids from the previous snapshot stay valid. Send `dedupe: false` to
   force the full tree.
+- A screenshot is also omitted when the tree is unchanged **and** a coarse
+  perceptual diff says the frame is static: the helper reduces each capture to a
+  64×36 luminance thumbnail and counts cells that moved by more than 6/255.
+  Below 2 % changed cells (blinking caret, a clock digit) the image is skipped
+  and the response says so. Videos, spinners, toasts, dialogs and any tree change
+  always send a fresh image. `force: true` bypasses the check.
 - Every snapshot stays in the conversation, so the cumulative cost grows with
   each call. Re-read state only after actions that change the screen, and prefer
   `detail: "screenshot"` for visual checks (~1.2k tokens, ~150 ms).

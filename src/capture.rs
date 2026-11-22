@@ -40,7 +40,59 @@ pub struct Capture {
     /// screen coordinates.
     pub source_width: i32,
     pub source_height: i32,
+    /// Coarse 64x36 luminance thumbnail used to detect visual changes.
+    pub signature: Vec<u8>,
     pub jpeg: Vec<u8>,
+}
+
+pub const SIGNATURE_COLS: usize = 64;
+pub const SIGNATURE_ROWS: usize = 36;
+
+/// Box-average luminance thumbnail.
+pub fn signature(rgb: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let mut out = vec![0u8; SIGNATURE_COLS * SIGNATURE_ROWS];
+    if width == 0 || height == 0 {
+        return out;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    for row in 0..SIGNATURE_ROWS {
+        let y0 = row * h / SIGNATURE_ROWS;
+        let y1 = (((row + 1) * h) / SIGNATURE_ROWS).max(y0 + 1).min(h);
+        for col in 0..SIGNATURE_COLS {
+            let x0 = col * w / SIGNATURE_COLS;
+            let x1 = (((col + 1) * w) / SIGNATURE_COLS).max(x0 + 1).min(w);
+            let mut sum = 0u64;
+            let mut count = 0u64;
+            for y in y0..y1 {
+                let base = y * w;
+                for x in x0..x1 {
+                    let offset = (base + x) * 3;
+                    let luma = (rgb[offset] as u32 * 299
+                        + rgb[offset + 1] as u32 * 587
+                        + rgb[offset + 2] as u32 * 114)
+                        / 1000;
+                    sum += luma as u64;
+                    count += 1;
+                }
+            }
+            out[row * SIGNATURE_COLS + col] = (sum / count.max(1)) as u8;
+        }
+    }
+    out
+}
+
+/// Fraction of thumbnail cells whose luminance moved more than 6/255.
+pub fn change_ratio(previous: &[u8], current: &[u8]) -> f32 {
+    if previous.len() != current.len() || previous.is_empty() {
+        return 1.0;
+    }
+    let changed = previous
+        .iter()
+        .zip(current)
+        .filter(|(a, b)| a.abs_diff(**b) > 6)
+        .count();
+    changed as f32 / previous.len() as f32
 }
 
 impl Capture {
@@ -166,13 +218,14 @@ fn frame_to_jpeg(
         g.context.Unmap(&staging, 0);
     }
 
-    let (jpeg, out_width, out_height) =
+    let (jpeg, out_width, out_height, signature) =
         encode_scaled(&rgb, width as u32, height as u32, quality, max_dimension)?;
     Ok(Capture {
         width: out_width as i32,
         height: out_height as i32,
         source_width: width as i32,
         source_height: height as i32,
+        signature,
         jpeg,
     })
 }
@@ -183,7 +236,7 @@ fn encode_scaled(
     height: u32,
     quality: u8,
     max_dimension: u32,
-) -> Result<(Vec<u8>, u32, u32), String> {
+) -> Result<(Vec<u8>, u32, u32, Vec<u8>), String> {
     let longest = width.max(height);
     if max_dimension > 0 && longest > max_dimension {
         let factor = max_dimension as f32 / longest as f32;
@@ -197,10 +250,12 @@ fn encode_scaled(
             new_height,
             image::imageops::FilterType::Lanczos3,
         );
+        let signature = signature(resized.as_raw(), new_width, new_height);
         let jpeg = encode_jpeg(resized.as_raw(), new_width, new_height, quality)?;
-        Ok((jpeg, new_width, new_height))
+        Ok((jpeg, new_width, new_height, signature))
     } else {
-        Ok((encode_jpeg(rgb, width, height, quality)?, width, height))
+        let signature = signature(rgb, width, height);
+        Ok((encode_jpeg(rgb, width, height, quality)?, width, height, signature))
     }
 }
 
@@ -374,15 +429,44 @@ pub fn capture_rect_gdi(rect: RECT, max_dimension: u32) -> Result<Capture, Strin
             rgb[o + 1] = pixels[i + 1];
             rgb[o + 2] = pixels[i];
         }
-        let (jpeg, out_width, out_height) =
+        let (jpeg, out_width, out_height, signature) =
             encode_scaled(&rgb, width as u32, height as u32, 80, max_dimension)?;
         Ok(Capture {
             width: out_width as i32,
             height: out_height as i32,
             source_width: width,
             source_height: height,
+            signature,
             jpeg,
         })
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signature_detects_visual_change() {
+        let (w, h) = (64usize, 36usize);
+        let mut rgb = vec![0u8; w * h * 3];
+        let before = signature(&rgb, w as u32, h as u32);
+        let same = signature(&rgb, w as u32, h as u32);
+        assert_eq!(change_ratio(&before, &same), 0.0);
+
+        // Brighten the top-left quadrant: exactly a quarter of the cells.
+        for y in 0..h / 2 {
+            for x in 0..w / 2 {
+                let offset = (y * w + x) * 3;
+                rgb[offset] = 255;
+                rgb[offset + 1] = 255;
+                rgb[offset + 2] = 255;
+            }
+        }
+        let after = signature(&rgb, w as u32, h as u32);
+        let ratio = change_ratio(&before, &after);
+        assert!(ratio > 0.20 && ratio < 0.30, "ratio was {ratio}");
+        assert_eq!(change_ratio(&before, &after[..10]), 1.0);
+    }
+}
