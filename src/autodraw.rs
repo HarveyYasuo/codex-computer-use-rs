@@ -589,7 +589,22 @@ pub fn resize_for_speed(
     let scale = f64::from(max_side) / f64::from(longest);
     let new_width = ((f64::from(width) * scale).round() as u32).max(1);
     let new_height = ((f64::from(height) * scale).round() as u32).max(1);
-    let resized = image.resize_exact(new_width, new_height, image::imageops::FilterType::Triangle);
+    // AutoDraw removes alpha with its own background color, which turns a
+    // transparent PNG black. Flatten onto white, matching the Paint canvas.
+    let rgba = image.to_rgba8();
+    let mut flattened = image::RgbImage::new(rgba.width(), rgba.height());
+    for (source, target) in rgba.pixels().zip(flattened.pixels_mut()) {
+        let alpha = u16::from(source.0[3]);
+        let blend = |channel: u8| -> u8 {
+            ((u16::from(channel) * alpha + 255 * (255 - alpha)) / 255) as u8
+        };
+        *target = image::Rgb([blend(source.0[0]), blend(source.0[1]), blend(source.0[2])]);
+    }
+    let resized = image::DynamicImage::ImageRgb8(flattened).resize_exact(
+        new_width,
+        new_height,
+        image::imageops::FilterType::Triangle,
+    );
     let directory = state_dir.join("uploads");
     std::fs::create_dir_all(&directory)
         .map_err(|error| format!("could not create {}: {error}", directory.display()))?;
@@ -731,6 +746,25 @@ mod tests {
 
         assert!(resize_for_speed(&root, &source, 500).unwrap().is_none());
         assert!(resize_for_speed(&root, &source, 0).unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resizing_flattens_transparency_onto_white() {
+        let root = std::env::temp_dir().join(format!("cua-autodraw-alpha-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("alpha.png");
+        let mut image = image::RgbaImage::new(20, 20);
+        image.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+        image.save(&source).unwrap();
+
+        let (path, width, height) = resize_for_speed(&root, &source, 10).unwrap().unwrap();
+        assert_eq!((width, height), (10, 10));
+        let decoded = image::open(&path).unwrap().to_rgba8();
+        assert_eq!(decoded.get_pixel(9, 9).0, [255, 255, 255, 255]);
+        assert_eq!(decoded.get_pixel(0, 0).0[3], 255);
 
         let _ = std::fs::remove_dir_all(&root);
     }
