@@ -642,8 +642,22 @@ fn autodraw_begin(app: &mut App, mcp: &mut McpState, args: &Value) -> Result<Vec
 }
 
 fn ad_begin_inner(app: &mut App, mcp: &mut McpState, args: &Value) -> Result<String, String> {
-    let image_path = ad_resolve_image(mcp, args)?;
+    let mut image_path = ad_resolve_image(mcp, args)?;
     let color_count = ad_i64(args, "color_count", 8, 2, 32)?;
+    let max_side = ad_i64(args, "max_side", 0, 0, 8192)? as u32;
+    let mut size_note = String::new();
+    if max_side > 0 {
+        let state = {
+            let client = mcp.autodraw.client()?;
+            client.state_dir().to_path_buf()
+        };
+        if let Some((path, width, height)) =
+            autodraw::resize_for_speed(&state, &image_path, max_side)?
+        {
+            image_path = path;
+            size_note = format!("resized to {width}x{height} (max_side {max_side})");
+        }
+    }
     let previous = mcp.autodraw.session_id.clone();
     let (loaded, prepared) = {
         let client = mcp.autodraw.client()?;
@@ -716,6 +730,10 @@ fn ad_begin_inner(app: &mut App, mcp: &mut McpState, args: &Value) -> Result<Str
     }
 
     let mut summary = ad_summary(mcp, "AutoDraw session prepared.");
+    if !size_note.is_empty() {
+        summary.push_str("\nprepared: ");
+        summary.push_str(&size_note);
+    }
     if let Some(window) = mcp.autodraw.window_id {
         if let Err(warning) = ad_validate_canvas_surface(mcp, window) {
             summary.push_str("\nwarning: ");
@@ -1595,7 +1613,8 @@ fn ad_select_palette(
             }
         }
         other => Err(format!(
-            "unknown palette mode {other:?}; use auto, paint_swatches, none, or palette_steps"
+            "unknown palette mode {other:?}; use auto, paint_swatches, none, or \
+             palette_steps"
         )),
     }
 }
@@ -2645,6 +2664,12 @@ fn tool_specs() -> Vec<Value> {
                         "maximum": 32,
                         "description": "Number of quantized color layers. Defaults to 8."
                     },
+                    "max_side": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 8192,
+                        "description": "Downscale the image so its longest side is at most this many pixels before drawing. Time scales with pixel count, so 0.71x the side is roughly 2x faster. 0 disables it."
+                    },
                     "window_id": {
                         "type": "integer",
                         "description": "Target drawing window from list_windows. Required to use screenshot-relative canvas coordinates."
@@ -2691,6 +2716,12 @@ fn tool_specs() -> Vec<Value> {
                     "image_base64": { "type": "string", "description": "Base64 image or data URL; prepares it first." },
                     "image_format": { "type": "string" },
                     "color_count": { "type": "integer", "minimum": 2, "maximum": 32 },
+                    "max_side": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 8192,
+                        "description": "Downscale a freshly prepared image so its longest side is at most this many pixels. 0 disables it."
+                    },
                     "window_id": {
                         "type": "integer",
                         "description": "Target drawing window. It is activated if needed and must own the foreground."

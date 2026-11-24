@@ -563,6 +563,48 @@ pub fn state_dir() -> Result<PathBuf, String> {
         .join(format!("session-{}", std::process::id())))
 }
 
+/// Downscale a source image so AutoDraw has fewer pixels to draw. Time scales
+/// with pixel count, so a 0.71x side is roughly 2x faster.
+pub fn resize_for_speed(
+    state_dir: &Path,
+    source: &Path,
+    max_side: u32,
+) -> Result<Option<(PathBuf, u32, u32)>, String> {
+    if max_side == 0 {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(source)
+        .map_err(|error| format!("could not read {source:?} for max_side: {error}"))?;
+    let image = image::load_from_memory(&bytes).map_err(|error| {
+        format!(
+            "could not decode {source:?} to apply max_side ({error}); supported formats are PNG \
+             and JPEG when resizing"
+        )
+    })?;
+    let (width, height) = (image.width(), image.height());
+    let longest = width.max(height);
+    if longest <= max_side {
+        return Ok(None);
+    }
+    let scale = f64::from(max_side) / f64::from(longest);
+    let new_width = ((f64::from(width) * scale).round() as u32).max(1);
+    let new_height = ((f64::from(height) * scale).round() as u32).max(1);
+    let resized = image.resize_exact(new_width, new_height, image::imageops::FilterType::Triangle);
+    let directory = state_dir.join("uploads");
+    std::fs::create_dir_all(&directory)
+        .map_err(|error| format!("could not create {}: {error}", directory.display()))?;
+    let path = directory.join(format!(
+        "{:016x}-{}x{}.png",
+        fnv1a(&bytes) ^ u64::from(max_side),
+        new_width,
+        new_height
+    ));
+    resized
+        .save_with_format(&path, image::ImageFormat::Png)
+        .map_err(|error| format!("could not write {}: {error}", path.display()))?;
+    Ok(Some((path, new_width, new_height)))
+}
+
 /// Stable, content-addressed file name for an image supplied as base64.
 pub fn upload_path(state_dir: &Path, bytes: &[u8], extension: &str) -> Result<PathBuf, String> {
     let extension = sanitize_extension(extension);
@@ -669,6 +711,26 @@ mod tests {
 
         let other = upload_path(&root, b"\x89PNG\r\n\x1a\nother", "png").unwrap();
         assert_ne!(first, other);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resizing_keeps_aspect_and_writes_png() {
+        let root = std::env::temp_dir().join(format!("cua-autodraw-resize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let source = root.join("source.png");
+        let image = image::RgbImage::from_pixel(100, 50, image::Rgb([0x12, 0x34, 0x56]));
+        image.save(&source).unwrap();
+
+        let (path, width, height) = resize_for_speed(&root, &source, 25).unwrap().unwrap();
+        assert_eq!((width, height), (25, 13));
+        let decoded = image::open(&path).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (25, 13));
+
+        assert!(resize_for_speed(&root, &source, 500).unwrap().is_none());
+        assert!(resize_for_speed(&root, &source, 0).unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&root);
     }

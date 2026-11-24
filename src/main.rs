@@ -113,7 +113,10 @@ fn main() {
     if let Some(parent) = args.parent_pid {
         watch_parent(parent);
     }
-    interrupt::install(args.mcp);
+    // Scripted runs can opt out of the global Escape hook entirely.
+    if std::env::var_os("CUA_NO_INTERRUPT").is_none() {
+        interrupt::install(args.mcp);
+    }
     overlay::start();
 
     if args.mcp {
