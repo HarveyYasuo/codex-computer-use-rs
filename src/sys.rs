@@ -8,7 +8,6 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE, HGLOBAL, HWND, LPARAM, POI
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
-use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     SetClipboardData,
@@ -421,28 +420,6 @@ pub fn window_at_point_skipping(x: i32, y: i32, skip_pid: u32) -> Option<WindowI
             guard += 1;
         }
         None
-    }
-}
-
-/// Read one physical screen pixel. Used to sample the real Paint swatches so
-/// the nearest-color mapping matches the installed theme, not a hard-coded
-/// table.
-pub fn pixel_color(x: i32, y: i32) -> Option<(u8, u8, u8)> {
-    unsafe {
-        let hdc = GetDC(None);
-        if hdc.is_invalid() {
-            return None;
-        }
-        let color = GetPixel(hdc, x, y);
-        let _ = ReleaseDC(None, hdc);
-        if color.0 == u32::MAX {
-            return None;
-        }
-        Some((
-            (color.0 & 0xff) as u8,
-            ((color.0 >> 8) & 0xff) as u8,
-            ((color.0 >> 16) & 0xff) as u8,
-        ))
     }
 }
 

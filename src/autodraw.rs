@@ -38,32 +38,6 @@ pub const TOOLS: &[&str] = &[
     "autodraw_get_session",
 ];
 
-/// Paint's standard 20-color palette. The names match the accessible names of
-/// the swatches in Paint 11; the RGB values are only a fallback when screen
-/// sampling is unavailable.
-pub const PAINT_SWATCHES: &[(&str, (u8, u8, u8))] = &[
-    ("Negro", (0x00, 0x00, 0x00)),
-    ("Gris", (0x7f, 0x7f, 0x7f)),
-    ("Rojo oscuro", (0x7f, 0x00, 0x00)),
-    ("Rojo", (0xff, 0x00, 0x00)),
-    ("Naranja", (0xff, 0x7f, 0x00)),
-    ("Amarillo", (0xff, 0xff, 0x00)),
-    ("Verde", (0x00, 0xff, 0x00)),
-    ("Turquesa", (0x00, 0xff, 0xff)),
-    ("Añil", (0x00, 0x00, 0xff)),
-    ("Púrpura", (0x7f, 0x00, 0x7f)),
-    ("Blanco", (0xff, 0xff, 0xff)),
-    ("Gris claro", (0xc0, 0xc0, 0xc0)),
-    ("Marrón", (0x7f, 0x3f, 0x00)),
-    ("Rosa", (0xff, 0x7f, 0x7f)),
-    ("Dorado", (0xff, 0xbf, 0x00)),
-    ("Amarillo claro", (0xff, 0xff, 0x7f)),
-    ("Lima", (0x7f, 0xff, 0x00)),
-    ("Turquesa claro", (0x7f, 0xff, 0xff)),
-    ("Gris azulado", (0x7f, 0x7f, 0xbf)),
-    ("Lavanda", (0x7f, 0x7f, 0xff)),
-];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Canvas {
     pub x: i32,
@@ -659,50 +633,9 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     hash
 }
 
-pub fn parse_hex(value: &str) -> Option<(u8, u8, u8)> {
-    let hex = value.trim().trim_start_matches('#');
-    if hex.len() != 6 {
-        return None;
-    }
-    let red = u8::from_str_radix(&hex[0..2], 16).ok()?;
-    let green = u8::from_str_radix(&hex[2..4], 16).ok()?;
-    let blue = u8::from_str_radix(&hex[4..6], 16).ok()?;
-    Some((red, green, blue))
-}
-
-/// Nearest standard Paint swatch for a quantized layer color.
-pub fn nearest_paint_swatch(color: &str) -> Option<(&'static str, (u8, u8, u8))> {
-    let (red, green, blue) = parse_hex(color)?;
-    PAINT_SWATCHES
-        .iter()
-        .map(|(name, rgb)| {
-            let dr = i32::from(red) - i32::from(rgb.0);
-            let dg = i32::from(green) - i32::from(rgb.1);
-            let db = i32::from(blue) - i32::from(rgb.2);
-            let distance = dr * dr + dg * dg + db * db;
-            (distance, *name, *rgb)
-        })
-        .min_by_key(|entry| entry.0)
-        .map(|(_, name, rgb)| (name, rgb))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn finds_the_nearest_paint_swatch() {
-        assert_eq!(nearest_paint_swatch("#000000").unwrap().0, "Negro");
-        assert_eq!(nearest_paint_swatch("#fe0101").unwrap().0, "Rojo");
-        assert_eq!(nearest_paint_swatch("#ffffff").unwrap().0, "Blanco");
-    }
-
-    #[test]
-    fn parses_short_and_long_hex() {
-        assert_eq!(parse_hex("#ff8000"), Some((255, 128, 0)));
-        assert_eq!(parse_hex("00FF00"), Some((0, 255, 0)));
-        assert_eq!(parse_hex("#fff"), None);
-    }
 
     #[test]
     fn sanitizes_extensions() {

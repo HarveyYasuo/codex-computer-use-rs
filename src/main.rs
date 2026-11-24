@@ -862,19 +862,6 @@ impl App {
         ))
     }
 
-    /// Map a screenshot-relative point to absolute screen coordinates using
-    /// the latest capture of a window. Used by the AutoDraw palette recipes.
-    pub(crate) fn screenshot_point(
-        &self,
-        window_id: i64,
-        x: f64,
-        y: f64,
-    ) -> Result<(i32, i32), String> {
-        let window = sys::window_by_id_live(window_id)
-            .ok_or_else(|| format!("window {window_id} is no longer available"))?;
-        self.screen_point(&window, x, y, None, "palette point")
-    }
-
     /// Convert a screenshot-relative rectangle into absolute screen pixels.
     /// Unlike mapping two corners this uses the capture scale directly, so a
     /// canvas that is exactly as wide as the source image stays exact.

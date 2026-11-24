@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::{autodraw, input, sys, App, DispatchError};
+use crate::{autodraw, sys, App, DispatchError};
 
 const INSTRUCTIONS: &str = "Computer Use drives the local Windows desktop. Typical workflow:
 1. Call computer_use_list_windows to find a target window id.
@@ -1067,11 +1067,6 @@ fn autodraw_run(app: &mut App, mcp: &mut McpState, args: &Value) -> Result<Vec<V
         );
     }
     let wait_ms = ad_i64(args, "wait_ms", 60_000, 1_000, 600_000)? as u64;
-    let skip_palette = args
-        .get("skip_palette")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        || args.get("palette").and_then(Value::as_str) == Some("none");
 
     let mut drawn = 0usize;
     let mut approved = 0usize;
@@ -1186,20 +1181,8 @@ fn autodraw_run(app: &mut App, mcp: &mut McpState, args: &Value) -> Result<Vec<V
         let window_id = ad_ensure_foreground(mcp, window_id)?;
         ad_validate_canvas_surface(mcp, window_id)?;
 
-        let palette_note = if skip_palette {
-            String::new()
-        } else {
-            ad_select_palette(
-                app,
-                mcp,
-                window_id,
-                args,
-                &layer,
-                index,
-                mcp.autodraw.layers.len(),
-            )?
-        };
-
+        // AutoDraw only draws: the caller must select the layer colour and
+        // brush in the target application with computer-use first.
         let started = {
             let client = mcp.autodraw.client()?;
             client.call(
@@ -1226,9 +1209,6 @@ fn autodraw_run(app: &mut App, mcp: &mut McpState, args: &Value) -> Result<Vec<V
                     .and_then(Value::as_u64)
                     .unwrap_or(0)
             );
-            if !palette_note.is_empty() {
-                note.push_str(&format!(" via {palette_note}"));
-            }
             note.push_str(": awaiting review");
             notes.push(note);
             if auto_approve {
@@ -1558,352 +1538,6 @@ fn ad_validate_canvas_surface(mcp: &McpState, window_id: i64) -> Result<(), Stri
         }
     }
     Ok(())
-}
-
-fn ad_select_palette(
-    app: &mut App,
-    mcp: &mut McpState,
-    window_id: i64,
-    args: &Value,
-    layer: &Value,
-    index: usize,
-    total: usize,
-) -> Result<String, String> {
-    let color = layer
-        .get("color_hex")
-        .and_then(Value::as_str)
-        .unwrap_or("#000000")
-        .to_string();
-    if args.get("palette_steps").is_some() || args.get("palette_file").is_some() {
-        let steps = ad_palette_steps(mcp, args)?
-            .ok_or_else(|| "palette_steps or palette_file did not contain a recipe".to_string())?;
-        let run = PaletteRun {
-            steps: &steps,
-            color: &color,
-            index,
-            total,
-        };
-        return ad_run_palette_steps(app, mcp, window_id, args, &run);
-    }
-    match args
-        .get("palette")
-        .and_then(Value::as_str)
-        .unwrap_or("auto")
-    {
-        "none" => Ok(String::new()),
-        "paint_swatches" => ad_paint_swatch(app, mcp, window_id, &color),
-        "auto" => {
-            if let Some(steps) = ad_palette_steps(mcp, args)? {
-                let run = PaletteRun {
-                    steps: &steps,
-                    color: &color,
-                    index,
-                    total,
-                };
-                ad_run_palette_steps(app, mcp, window_id, args, &run)
-            } else if ad_is_paint(window_id) {
-                ad_paint_swatch(app, mcp, window_id, &color)
-            } else {
-                Err(
-                    "AutoDraw needs a palette recipe for this application. Pass palette_steps \
-                     (click/key/type/wait actions that select the layer color) or palette_file, \
-                     or use palette:\"paint_swatches\" for MS Paint."
-                        .to_string(),
-                )
-            }
-        }
-        other => Err(format!(
-            "unknown palette mode {other:?}; use auto, paint_swatches, none, or \
-             palette_steps"
-        )),
-    }
-}
-
-fn ad_is_paint(window_id: i64) -> bool {
-    sys::window_by_id_live(window_id)
-        .map(|window| window.exe.to_ascii_lowercase().contains("mspaint"))
-        .unwrap_or(false)
-}
-
-fn ad_palette_steps(mcp: &mut McpState, args: &Value) -> Result<Option<Vec<Value>>, String> {
-    if let Some(steps) = args.get("palette_steps") {
-        return ad_steps_from_value(steps).map(Some);
-    }
-    if let Some(path) = args.get("palette_file").and_then(Value::as_str) {
-        return ad_steps_from_file(std::path::Path::new(path)).map(Some);
-    }
-    if let Some(path) = std::env::var_os("CUA_AUTODRAW_PALETTE") {
-        let path = std::path::PathBuf::from(path);
-        if path.is_file() {
-            return ad_steps_from_file(&path).map(Some);
-        }
-    }
-    let exe = {
-        let client = mcp.autodraw.client()?;
-        client.exe().to_path_buf()
-    };
-    let default = exe
-        .parent()
-        .and_then(std::path::Path::parent)
-        .map(|root| root.join("palette.json"));
-    if let Some(path) = default {
-        if path.is_file() {
-            return ad_steps_from_file(&path).map(Some);
-        }
-    }
-    Ok(None)
-}
-
-fn ad_steps_from_file(path: &std::path::Path) -> Result<Vec<Value>, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| format!("could not read palette recipe {path:?}: {error}"))?;
-    let value: Value = serde_json::from_str(&text)
-        .map_err(|error| format!("palette recipe {path:?} is not valid JSON: {error}"))?;
-    ad_steps_from_value(&value)
-}
-
-fn ad_steps_from_value(value: &Value) -> Result<Vec<Value>, String> {
-    let steps = value
-        .get("steps")
-        .or_else(|| value.get("palette"))
-        .unwrap_or(value);
-    steps.as_array().cloned().ok_or_else(|| {
-        "palette steps must be a JSON array or an object with a steps array".to_string()
-    })
-}
-
-struct PaletteRun<'a> {
-    steps: &'a [Value],
-    color: &'a str,
-    index: usize,
-    total: usize,
-}
-
-fn ad_run_palette_steps(
-    app: &mut App,
-    mcp: &mut McpState,
-    window_id: i64,
-    args: &Value,
-    run: &PaletteRun<'_>,
-) -> Result<String, String> {
-    let PaletteRun {
-        steps,
-        color,
-        index,
-        total,
-    } = *run;
-    if steps.is_empty() {
-        return Ok(String::new());
-    }
-    let paint = ad_is_paint(window_id);
-    let step_delay = ad_i64(
-        args,
-        "step_delay_ms",
-        if paint { 350 } else { 200 },
-        0,
-        5_000,
-    )? as u64;
-    let settle = ad_i64(args, "settle_ms", if paint { 500 } else { 300 }, 0, 5_000)? as u64;
-    let hex = color.trim_start_matches('#');
-    for step in steps {
-        if crate::interrupt::requested() {
-            return Err(crate::interrupt::STOP_MESSAGE.to_string());
-        }
-        let action = step
-            .get("action")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "each palette step needs an action".to_string())?;
-        match action {
-            "click" => {
-                ad_require_palette_foreground(mcp, window_id)?;
-                let (x, y) = ad_step_point(app, window_id, args, step)?;
-                let button = input::MouseButton::parse(step.get("button").and_then(Value::as_str))?;
-                let count = step
-                    .get("count")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(1)
-                    .clamp(1, 3) as u32;
-                input::click_at(x, y, button, count)?;
-            }
-            "move" => {
-                ad_require_palette_foreground(mcp, window_id)?;
-                let (x, y) = ad_step_point(app, window_id, args, step)?;
-                input::move_to(x, y)?;
-            }
-            "key" => {
-                ad_require_palette_foreground(mcp, window_id)?;
-                let keys = step
-                    .get("keys")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "key steps need a keys string".to_string())?;
-                input::press_keys(keys)?;
-            }
-            "type" => {
-                ad_require_palette_foreground(mcp, window_id)?;
-                let text = step
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "type steps need a text string".to_string())?;
-                let text = ad_bind_placeholders(text, hex, color, index, total);
-                input::paste_text(&text)?;
-            }
-            "wait" => {
-                let ms = step
-                    .get("ms")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(250)
-                    .min(5_000);
-                thread::sleep(Duration::from_millis(ms));
-            }
-            other => return Err(format!("unknown palette step action: {other}")),
-        }
-        if step_delay > 0 {
-            thread::sleep(Duration::from_millis(step_delay));
-        }
-    }
-    if settle > 0 {
-        thread::sleep(Duration::from_millis(settle));
-    }
-    Ok(format!("{} palette step(s)", steps.len()))
-}
-
-fn ad_bind_placeholders(text: &str, hex: &str, color: &str, index: usize, total: usize) -> String {
-    text.replace("{hex_nohash}", hex)
-        .replace("{hex}", hex)
-        .replace("{color}", color)
-        .replace("{index}", &(index + 1).to_string())
-        .replace("{total}", &total.to_string())
-}
-
-fn ad_step_point(
-    app: &App,
-    window_id: i64,
-    args: &Value,
-    step: &Value,
-) -> Result<(i32, i32), String> {
-    let x = step
-        .get("x")
-        .and_then(Value::as_f64)
-        .ok_or_else(|| "palette click/move steps need x and y".to_string())?;
-    let y = step
-        .get("y")
-        .and_then(Value::as_f64)
-        .ok_or_else(|| "palette click/move steps need x and y".to_string())?;
-    let space = args
-        .get("coords")
-        .and_then(Value::as_str)
-        .unwrap_or("screenshot");
-    if space == "screen" {
-        Ok((ad_round(x, "palette x")?, ad_round(y, "palette y")?))
-    } else {
-        app.screenshot_point(window_id, x, y)
-    }
-}
-
-fn ad_require_palette_foreground(mcp: &mut McpState, window_id: i64) -> Result<(), String> {
-    let window = sys::window_by_id_live(window_id)
-        .ok_or_else(|| format!("window {window_id} is no longer available"))?;
-    if !sys::is_foreground(window.hwnd) {
-        return Err(
-            "the drawing window lost the foreground while selecting a palette color; palette \
-             input was stopped"
-                .to_string(),
-        );
-    }
-    mcp.autodraw.window_id = Some(window_id);
-    Ok(())
-}
-
-fn ad_paint_swatch(
-    app: &mut App,
-    mcp: &mut McpState,
-    window_id: i64,
-    color: &str,
-) -> Result<String, String> {
-    let window_id = ad_ensure_foreground(mcp, Some(window_id))?;
-    let found = call_helper(
-        app,
-        "find_elements",
-        &json!({
-            "window": { "id": window_id },
-            "query": "list item",
-            "roles": ["list item"],
-            "limit": 100
-        }),
-    )?;
-    let matches = found
-        .get("matches")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut candidates: Vec<(i64, String, (u8, u8, u8))> = Vec::new();
-    for item in &matches {
-        let width = item.get("width").and_then(Value::as_i64).unwrap_or(0);
-        let height = item.get("height").and_then(Value::as_i64).unwrap_or(0);
-        if !(8..=80).contains(&width) || !(8..=80).contains(&height) {
-            continue;
-        }
-        let name = item
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if name.is_empty() {
-            continue;
-        }
-        let cx = item.get("center_x").and_then(Value::as_i64).unwrap_or(0) as i32;
-        let cy = item.get("center_y").and_then(Value::as_i64).unwrap_or(0) as i32;
-        let rgb = sys::pixel_color(cx, cy)
-            .or_else(|| ad_static_swatch(&name))
-            .unwrap_or((0, 0, 0));
-        let index = item.get("index").and_then(Value::as_i64).unwrap_or(-1);
-        if index >= 0 {
-            candidates.push((index, name, rgb));
-        }
-    }
-    if candidates.is_empty() {
-        return Err(
-            "Paint's color swatches were not found in the accessibility tree. Open the Colors \
-             palette (or press the color picker button) and retry, or pass palette_steps."
-                .to_string(),
-        );
-    }
-    let target = autodraw::parse_hex(color).unwrap_or((0, 0, 0));
-    let preferred = autodraw::nearest_paint_swatch(color).map(|(name, _)| name);
-    let chosen = preferred
-        .and_then(|name| candidates.iter().find(|candidate| candidate.1 == name))
-        .or_else(|| {
-            candidates
-                .iter()
-                .min_by_key(|candidate| ad_color_distance(candidate.2, target))
-        })
-        .expect("candidates is not empty");
-    call_helper(
-        app,
-        "click_element",
-        &json!({ "window": { "id": window_id }, "element_index": chosen.0 }),
-    )?;
-    thread::sleep(Duration::from_millis(450));
-    Ok(format!("swatch \"{}\" ({})", chosen.1, ad_hex(chosen.2)))
-}
-
-fn ad_static_swatch(name: &str) -> Option<(u8, u8, u8)> {
-    autodraw::PAINT_SWATCHES
-        .iter()
-        .find(|(candidate, _)| *candidate == name)
-        .map(|(_, rgb)| *rgb)
-}
-
-fn ad_color_distance(left: (u8, u8, u8), right: (u8, u8, u8)) -> i32 {
-    let dr = i32::from(left.0) - i32::from(right.0);
-    let dg = i32::from(left.1) - i32::from(right.1);
-    let db = i32::from(left.2) - i32::from(right.2);
-    dr * dr + dg * dg + db * db
-}
-
-fn ad_hex(rgb: (u8, u8, u8)) -> String {
-    format!("#{:02x}{:02x}{:02x}", rgb.0, rgb.1, rgb.2)
 }
 
 fn ad_job_note(progress: &Value, mcp: &McpState) -> String {
@@ -2640,7 +2274,7 @@ fn tool_specs() -> Vec<Value> {
             "Prepare an image with the bundled AutoDraw MCP extension. It loads the image, \
              quantizes it into color layers, and optionally maps the target canvas. AutoDraw does \
              the drawing with optimized mouse strokes, unlike drag_path. Provide image_path or \
-             image_base64 (data URLs are accepted). Canvas and palette coordinates are \
+             image_base64 (data URLs are accepted). Canvas coordinates are \
              screenshot-relative when window_id is set (default), or physical screen pixels with \
              coords='screen'. This call does not draw anything.",
             json!({
@@ -2689,7 +2323,7 @@ fn tool_specs() -> Vec<Value> {
                     "coords": {
                         "type": "string",
                         "enum": ["screenshot", "screen"],
-                        "description": "Coordinate space for canvas and palette. Defaults to 'screenshot' when window_id is present, otherwise 'screen'."
+                        "description": "Coordinate space for the canvas. Defaults to 'screenshot' when window_id is present, otherwise 'screen'."
                     }
                 },
                 "additionalProperties": false
@@ -2697,10 +2331,11 @@ fn tool_specs() -> Vec<Value> {
         ),
         tool(
             "autodraw_run",
-            "Draw with AutoDraw. It selects each layer color, starts one layer at a time, and waits \
-             for the strokes to finish. AutoDraw requires a review after every layer: leave \
-             auto_approve=false to stop at awaiting_review and call autodraw_review after \
-             verifying the canvas, or set auto_approve=true to record approval without visual \
+            "Draw with AutoDraw. AutoDraw only draws: select the layer colour and brush in the \
+             target application with computer_use tools before calling this. It starts one layer at \
+             a time and waits for the strokes to finish. AutoDraw requires a review after every \
+             layer: leave auto_approve=false to stop at awaiting_review and call autodraw_review \
+             after verifying the canvas, or set auto_approve=true to record approval without visual \
              review and continue. max_layers defaults to 1; max_layers=0 draws every pending layer \
              and requires auto_approve=true. If no session exists, pass image_path/image_base64 \
              and the image is prepared first. The target canvas must be in the foreground; the \
@@ -2741,35 +2376,7 @@ fn tool_specs() -> Vec<Value> {
                     "coords": {
                         "type": "string",
                         "enum": ["screenshot", "screen"],
-                        "description": "Coordinate space for canvas and palette coordinates."
-                    },
-                    "palette": {
-                        "type": "string",
-                        "enum": ["auto", "paint_swatches", "none"],
-                        "description": "Color selection strategy. 'auto' uses palette_steps/palette_file, then Paint swatches when the target is mspaint. 'paint_swatches' finds Paint's accessible color swatches and clicks the nearest one. 'none' assumes the correct color and brush are already selected."
-                    },
-                    "palette_steps": {
-                        "type": "array",
-                        "description": "Custom color-selection recipe executed before each layer. Placeholders in text: {hex} (RRGGBB), {color} (#RRGGBB), {index}, {total}. Coordinates use the same coords space. Keep steps slow: Paint can freeze when UI events arrive too quickly.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "action": { "type": "string", "enum": ["click", "move", "key", "type", "wait"] },
-                                "x": { "type": "number" },
-                                "y": { "type": "number" },
-                                "count": { "type": "integer", "minimum": 1, "maximum": 3 },
-                                "button": { "type": "string", "enum": ["left", "right", "middle"] },
-                                "keys": { "type": "string", "description": "X11-style chord, e.g. Control_L+a." },
-                                "text": { "type": "string" },
-                                "ms": { "type": "integer", "minimum": 0, "maximum": 5000 }
-                            },
-                            "required": ["action"],
-                            "additionalProperties": false
-                        }
-                    },
-                    "palette_file": {
-                        "type": "string",
-                        "description": "Path to a JSON recipe (array or {steps:[...]}). Defaults to extensions/autodraw/palette.json or CUA_AUTODRAW_PALETTE."
+                        "description": "Coordinate space for the canvas."
                     },
                     "max_layers": {
                         "type": "integer",
@@ -2786,22 +2393,6 @@ fn tool_specs() -> Vec<Value> {
                         "minimum": 1000,
                         "maximum": 600000,
                         "description": "Maximum wait per layer before returning progress. Defaults to 60000."
-                    },
-                    "skip_palette": {
-                        "type": "boolean",
-                        "description": "Do not change the color before starting the layer. Defaults to false."
-                    },
-                    "step_delay_ms": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": 5000,
-                        "description": "Delay after each palette action. Defaults to 350 ms for Paint and 200 ms otherwise; increase it if Paint is slow."
-                    },
-                    "settle_ms": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": 5000,
-                        "description": "Delay after the palette recipe before starting the layer. Defaults to 500 ms for Paint and 300 ms otherwise."
                     }
                 },
                 "additionalProperties": false
@@ -2923,24 +2514,6 @@ mod tests {
     }
 
     #[test]
-    fn binds_palette_placeholders() {
-        assert_eq!(
-            ad_bind_placeholders(
-                "color {color} hex {hex} raw {hex_nohash}",
-                "ff8000",
-                "#ff8000",
-                0,
-                4
-            ),
-            "color #ff8000 hex ff8000 raw ff8000"
-        );
-        assert_eq!(
-            ad_bind_placeholders("layer {index}/{total}", "000000", "#000000", 2, 5),
-            "layer 3/5"
-        );
-    }
-
-    #[test]
     fn reviewed_job_detection_ignores_job_state() {
         let state = json!({
             "last_job": { "job_id": "j1", "layer_id": "l1", "state": "awaiting_review" },
@@ -2974,21 +2547,6 @@ mod tests {
         });
         assert!(ad_review_landed(&reconciled, "j1", "approved", true));
         assert!(!ad_review_landed(&reconciled, "j1", "approved", false));
-    }
-
-    #[test]
-    fn accepts_palette_recipes_in_both_shapes() {
-        let array = json!([{ "action": "wait", "ms": 10 }]);
-        assert_eq!(ad_steps_from_value(&array).unwrap().len(), 1);
-
-        let wrapped = json!({ "steps": [{ "action": "click", "x": 1, "y": 2 }] });
-        assert_eq!(ad_steps_from_value(&wrapped).unwrap().len(), 1);
-
-        let named =
-            json!({ "name": "example", "palette": [{ "action": "key", "keys": "Return" }] });
-        assert_eq!(ad_steps_from_value(&named).unwrap().len(), 1);
-
-        assert!(ad_steps_from_value(&json!({ "steps": 3 })).is_err());
     }
 
     #[test]
