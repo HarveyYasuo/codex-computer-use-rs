@@ -20,11 +20,14 @@ This is the difference between `drag_path` and `autodraw_run`:
 extensions/autodraw/
   palette.example.json   (unused) example of a former recipe format
   sync-runtime.ps1       copies the Windows runtime into runtime/
-  runtime/               AutoDraw.exe + dependencies (git-ignored, ~73 MB)
+  runtime/               stock AutoDraw.exe + dependencies (git-ignored, ~73 MB)
+  runtime-fast/          patched build: 1 ms timer, high priority, speed overrides
 ```
 
-`runtime/` is not committed. Populate it with `sync-runtime.ps1`; the
-computer-use server also accepts an explicit path through `CUA_AUTODRAW_EXE`.
+`runtime/` and `runtime-fast/` are not committed. Populate `runtime/` with
+`sync-runtime.ps1`; the computer-use server also accepts an explicit path
+through `CUA_AUTODRAW_EXE`. `runtime-fast/` is produced from the patched
+AutoDraw source tree (the `speed` section below lists the changes).
 
 ## Tools
 
@@ -71,9 +74,10 @@ layer is actually complete.
 
 ## Stopping
 
-- **Left Alt** is AutoDraw's own stop hotkey (`Keybind_StopDrawing` in
-  `%LOCALAPPDATA%\AutoDraw\Config.json`). It cancels the layer immediately but
-  leaves it partial.
+- The configured stop key (`Keybind_StopDrawing` in
+  `%LOCALAPPDATA%\AutoDraw\Config.json`) cancels the layer immediately but
+  leaves it partial. The stock binding is Left Alt, which also fires on
+  Alt+Tab and loses the layer; F12 avoids that.
 - **Escape** cancels the current MCP request; the server also sends
   `autodraw_cancel`.
 - `autodraw_cancel` is the explicit tool equivalent.
@@ -88,25 +92,44 @@ layer is actually complete.
 
 ## Speed
 
-AutoDraw waits once per pixel and again per disconnected-pixel gap. The gap
-wait is `ClickDelay * 2500` Stopwatch ticks and the pixel wait goes through
-`Task.Delay`, so Windows' ~15.6 ms timer resolution dominates: roughly 25-30 ms
-per pixel on a fresh process.
+AutoDraw waits once per pixel and again per disconnected-pixel gap. On Windows
+those waits go through `Task.Delay`, so the ~15.6 ms system timer is the real
+floor: the unpatched build spends roughly 25-30 ms per pixel.
 
-The local runtime in `runtime-fast/` is built from the AutoDraw source with two
-changes: it calls `timeBeginPeriod(1)` at MCP startup and reads two optional
-environment variables:
+`runtime-fast/` is built from the AutoDraw source with three changes: it calls
+`timeBeginPeriod(1)` at MCP startup, raises its process priority (and disables
+power throttling) so the rate does not decay in the background, and it reads two
+optional environment variables:
 
 | Variable | Effect |
 | --- | --- |
-| `AUTODRAW_GAP_MS` | Wait between disconnected pixels in milliseconds (default ~150). |
-| `AUTODRAW_PIXEL_MS` | Wait between connected pixels in milliseconds (default 1). |
+| `AUTODRAW_GAP_MS` | Wait between disconnected strokes in milliseconds. |
+| `AUTODRAW_PIXEL_MS` | Wait after each pixel of a continuous stroke. |
 
 With `AUTODRAW_GAP_MS=2` and `AUTODRAW_PIXEL_MS=0.5` the same layer goes from
-95.9 s to 7.3 s (~30.2 -> 2.3 ms/px) with no visible gaps. The same startup
-also raises the process priority and disables Windows power throttling so the
-rate does not decay while the window is in the background. `runtime/` keeps the
-unpatched build for comparison; point `CUA_AUTODRAW_EXE` at either one.
+95.9 s to 7.3 s (~30.2 -> 2.3 ms/px) with no visible gaps.
+
+`locate_exe` prefers `runtime-fast/AutoDraw.exe` when it exists and falls back to
+`runtime/`, so every MCP client gets the patched build by default. The patched
+build also reports its effective timing in `initialize`; the tool output shows it
+as `speed: gap X ms, pixel Y ms`, and a build that ignores the overrides is
+called out explicitly.
+
+### Choosing a speed from the tools
+
+The speed is a tool argument, not something the model has to infer:
+
+- `speed: "fast"` - 2 ms gap, 0.5 ms/pixel. Desktop paint apps such as Paint.
+- `speed: "balanced"` - 12 ms, 2 ms. **Default** when neither the call nor the
+  environment sets anything.
+- `speed: "careful"` - 40 ms, 6 ms. Games and in-app canvases (Roblox drawing
+  surfaces, for example) that skip or merge strokes drawn quickly.
+
+`gap_ms` and `pixel_ms` override either value of the preset, which is how you
+tune a target that needs a margin between the presets. Both `autodraw_begin` and
+`autodraw_run` accept them. AutoDraw reads its timing once at startup, so a
+change restarts the helper process; the restart is refused while a layer is
+still drawing, and the drawn layers are preserved because sessions live on disk.
 
 Tip for Paint: `Ctrl+A` selects the whole canvas and switches to the
 **selection** tool. After clearing a canvas that way, click the pencil again

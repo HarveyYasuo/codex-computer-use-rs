@@ -52,6 +52,61 @@ impl Canvas {
     }
 }
 
+/// Mouse timing AutoDraw uses while drawing. `gap_ms` is the pause between
+/// disconnected strokes and `pixel_ms` the pause after each pixel of a
+/// continuous one. AutoDraw reads them once at startup, so changing them means
+/// restarting the helper process.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Speed {
+    pub gap_ms: f64,
+    pub pixel_ms: f64,
+}
+
+impl Speed {
+    /// Desktop paint apps keep up with this; verified in Paint.
+    pub const FAST: Speed = Speed {
+        gap_ms: 2.0,
+        pixel_ms: 0.5,
+    };
+    /// Safe default: still fast, but leaves the target room to catch up.
+    pub const BALANCED: Speed = Speed {
+        gap_ms: 12.0,
+        pixel_ms: 2.0,
+    };
+    /// Games and engines that drop input when strokes arrive too fast.
+    pub const CAREFUL: Speed = Speed {
+        gap_ms: 40.0,
+        pixel_ms: 6.0,
+    };
+
+    pub fn preset(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "fast" => Some(Self::FAST),
+            "balanced" | "default" => Some(Self::BALANCED),
+            "careful" | "slow" => Some(Self::CAREFUL),
+            _ => None,
+        }
+    }
+
+    /// Timing from AUTODRAW_GAP_MS/AUTODRAW_PIXEL_MS, when both are set.
+    pub fn from_env() -> Option<Self> {
+        let parse = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|raw| raw.trim().parse::<f64>().ok())
+                .filter(|value| value.is_finite() && *value >= 0.0)
+        };
+        Some(Self {
+            gap_ms: parse("AUTODRAW_GAP_MS")?,
+            pixel_ms: parse("AUTODRAW_PIXEL_MS")?,
+        })
+    }
+
+    pub fn describe(&self) -> String {
+        format!("gap {} ms, pixel {} ms", self.gap_ms, self.pixel_ms)
+    }
+}
+
 /// Per-connection AutoDraw state. The MCP server is single threaded, so a
 /// plain owned client is enough.
 #[derive(Default)]
@@ -64,6 +119,9 @@ pub struct Integration {
     pub window_id: Option<i64>,
     pub last_job: Option<String>,
     pub layers: Vec<Value>,
+    /// Speed requested by the caller. `None` means "whatever the helper
+    /// inherits from the environment".
+    pub requested_speed: Option<Speed>,
 }
 
 impl Integration {
@@ -81,9 +139,32 @@ impl Integration {
 
     pub fn client(&mut self) -> Result<&mut Client, String> {
         if self.client.is_none() {
-            self.client = Some(Client::start()?);
+            // Nobody asked for a specific timing: honour the environment, then
+            // fall back to balanced so the helper is never left at AutoDraw's
+            // 250 ms inter-stroke default.
+            let speed = self
+                .requested_speed
+                .or_else(Speed::from_env)
+                .or(Some(Speed::BALANCED));
+            self.client = Some(Client::start_with(speed)?);
         }
         Ok(self.client.as_mut().expect("client was just created"))
+    }
+
+    /// Timing the running helper reported, when its build reports it.
+    pub fn speed(&self) -> Option<Speed> {
+        self.client.as_ref().and_then(|client| client.speed)
+    }
+
+    /// Restart the helper so it starts with another timing. Returns whether a
+    /// restart was needed; the next `client()` call spawns the new process.
+    pub fn request_speed(&mut self, speed: Option<Speed>) -> bool {
+        if speed.is_none() || speed == self.requested_speed {
+            return false;
+        }
+        self.client = None;
+        self.requested_speed = speed;
+        true
     }
 }
 
@@ -96,6 +177,7 @@ pub struct Client {
     state_dir: PathBuf,
     server: Value,
     tool_names: Vec<String>,
+    speed: Option<Speed>,
     logs: Arc<Mutex<VecDeque<String>>>,
     reader: Option<JoinHandle<()>>,
     stderr: Option<JoinHandle<()>>,
@@ -156,13 +238,13 @@ impl Drop for KillOnClose {
 }
 
 impl Client {
-    pub fn start() -> Result<Self, String> {
+    pub fn start_with(speed: Option<Speed>) -> Result<Self, String> {
         let exe = locate_exe()?;
         let state_dir = state_dir()?;
-        Self::spawn(exe, state_dir)
+        Self::spawn(exe, state_dir, speed)
     }
 
-    pub fn spawn(exe: PathBuf, state_dir: PathBuf) -> Result<Self, String> {
+    pub fn spawn(exe: PathBuf, state_dir: PathBuf, speed: Option<Speed>) -> Result<Self, String> {
         std::fs::create_dir_all(&state_dir).map_err(|error| {
             format!("could not create AutoDraw state directory {state_dir:?}: {error}")
         })?;
@@ -174,6 +256,11 @@ impl Client {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(speed) = speed {
+            command
+                .env("AUTODRAW_GAP_MS", speed.gap_ms.to_string())
+                .env("AUTODRAW_PIXEL_MS", speed.pixel_ms.to_string());
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -251,6 +338,7 @@ impl Client {
             state_dir,
             server: json!({}),
             tool_names: Vec::new(),
+            speed: None,
             logs,
             reader: Some(reader),
             stderr: Some(stderr_thread),
@@ -270,6 +358,18 @@ impl Client {
             Duration::from_secs(90),
         )?;
         client.server = initialized;
+        // Builds that honour the overrides report the timing they ended up
+        // using; older builds omit it and silently keep their own defaults.
+        client.speed = client
+            .server
+            .get("serverInfo")
+            .and_then(|info| info.get("speed"))
+            .and_then(|speed| {
+                Some(Speed {
+                    gap_ms: speed.get("gap_ms")?.as_f64()?,
+                    pixel_ms: speed.get("pixel_ms")?.as_f64()?,
+                })
+            });
         client.notify("notifications/initialized", json!({}))?;
         let listed = client.request("tools/list", json!({}), Duration::from_secs(30))?;
         if let Some(tools) = listed.get("tools").and_then(Value::as_array) {
@@ -498,7 +598,11 @@ pub fn locate_exe() -> Result<PathBuf, String> {
     }
 
     for root in roots {
+        // runtime-fast is the same AutoDraw build with the 1 ms timer, high
+        // process priority and AUTODRAW_*GAP timing overrides applied. Prefer
+        // it when it has been built, so every MCP client gets the fast path.
         for relative in [
+            "extensions/autodraw/runtime-fast/AutoDraw.exe",
             "extensions/autodraw/runtime/AutoDraw.exe",
             "extensions/autodraw/AutoDraw.exe",
             "AutoDraw.exe",

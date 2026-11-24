@@ -42,7 +42,9 @@ Use at any time by pressing the physical Escape key.
 For image-to-drawing work, use the bundled AutoDraw extension instead of drawing pixel by pixel \
 with drag_path: autodraw_begin prepares an image, autodraw_run selects colors and draws optimized \
 layers, and autodraw_review records the required per-layer review. AutoDraw draws with whatever \
-brush and color are active, so the target canvas must be in the foreground.";
+brush and color are active, so the target canvas must be in the foreground. Stroke timing is \
+adjustable: pass speed (fast for Paint-like apps, balanced by default, careful for games and \
+canvases that skip strokes drawn quickly) or explicit gap_ms/pixel_ms to autodraw_begin/run.";
 
 /// MCP-side bookkeeping: dedupe state and the counters surfaced by `stats`.
 #[derive(Default)]
@@ -642,6 +644,7 @@ fn autodraw_begin(app: &mut App, mcp: &mut McpState, args: &Value) -> Result<Vec
 }
 
 fn ad_begin_inner(app: &mut App, mcp: &mut McpState, args: &Value) -> Result<String, String> {
+    let speed_note = ad_apply_speed(mcp, args)?;
     let mut image_path = ad_resolve_image(mcp, args)?;
     let color_count = ad_i64(args, "color_count", 8, 2, 32)?;
     let max_side = ad_i64(args, "max_side", 0, 0, 8192)? as u32;
@@ -730,6 +733,10 @@ fn ad_begin_inner(app: &mut App, mcp: &mut McpState, args: &Value) -> Result<Str
     }
 
     let mut summary = ad_summary(mcp, "AutoDraw session prepared.");
+    if let Some(note) = speed_note {
+        summary.push('\n');
+        summary.push_str(&note);
+    }
     if !size_note.is_empty() {
         summary.push_str("\nprepared: ");
         summary.push_str(&size_note);
@@ -929,6 +936,14 @@ fn ad_summary(mcp: &McpState, headline: &str) -> String {
     if let Some(window) = state.window_id {
         out.push_str(&format!("\nwindow_id: {window}"));
     }
+    if let Some(speed) = state.speed() {
+        out.push_str(&format!("\nspeed: {}", speed.describe()));
+    } else if state.client.is_some() {
+        out.push_str(
+            "\nspeed: this AutoDraw build does not report its stroke timing, so speed overrides \
+             are ignored. Use extensions/autodraw/runtime-fast (or point CUA_AUTODRAW_EXE at it).",
+        );
+    }
 
     let mut pending = 0usize;
     let mut review = 0usize;
@@ -1049,6 +1064,19 @@ fn autodraw_run(app: &mut App, mcp: &mut McpState, args: &Value) -> Result<Vec<V
     if mcp.autodraw.session_id.is_none() || has_image {
         ad_begin_inner(app, mcp, args)?;
     }
+    // ad_begin_inner already applied the speed when it prepared an image.
+    let speed_note = if has_image {
+        None
+    } else {
+        ad_apply_speed(mcp, args)?
+    };
+    let with_speed_note = |mut body: String| {
+        if let Some(note) = &speed_note {
+            body.push('\n');
+            body.push_str(note);
+        }
+        body
+    };
     let session = mcp
         .autodraw
         .session_id
@@ -1110,7 +1138,7 @@ fn autodraw_run(app: &mut App, mcp: &mut McpState, args: &Value) -> Result<Vec<V
                     notes.push(ad_job_note(&progress, mcp));
                     drawn += 1;
                 }
-                "drawing" => return Ok(vec![text(ad_still_drawing(&progress))]),
+                "drawing" => return Ok(vec![text(with_speed_note(ad_still_drawing(&progress)))]),
                 _ => return Err(ad_job_problem(&progress)),
             }
             // The layer record, not the job record, tells whether this job still
@@ -1146,7 +1174,7 @@ fn autodraw_run(app: &mut App, mcp: &mut McpState, args: &Value) -> Result<Vec<V
                         .get("last_job")
                         .cloned()
                         .unwrap_or_else(|| json!({ "job_id": job }));
-                    return Ok(vec![text(ad_awaiting_review(&progress))]);
+                    return Ok(vec![text(with_speed_note(ad_awaiting_review(&progress)))]);
                 }
             }
         }
@@ -1219,10 +1247,10 @@ fn autodraw_run(app: &mut App, mcp: &mut McpState, args: &Value) -> Result<Vec<V
                 ad_approve(mcp, &session, &job)?;
                 approved += 1;
             } else {
-                return Ok(vec![text(ad_awaiting_review(&progress))]);
+                return Ok(vec![text(with_speed_note(ad_awaiting_review(&progress)))]);
             }
         } else if state == "drawing" {
-            return Ok(vec![text(ad_still_drawing(&progress))]);
+            return Ok(vec![text(with_speed_note(ad_still_drawing(&progress)))]);
         } else {
             return Err(ad_job_problem(&progress));
         }
@@ -1234,6 +1262,7 @@ fn autodraw_run(app: &mut App, mcp: &mut McpState, args: &Value) -> Result<Vec<V
     for note in notes {
         out.push_str(&format!("  {note}\n"));
     }
+    out = with_speed_note(out);
     out.push_str(&ad_summary(mcp, "Current session:"));
     Ok(vec![text(out)])
 }
@@ -1658,6 +1687,87 @@ fn ad_i64(args: &Value, name: &str, default: i64, min: i64, max: i64) -> Result<
 
 fn ad_json(value: &Value) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| value.to_string())
+}
+
+/// Parse the optional speed knobs accepted by autodraw_begin/autodraw_run.
+/// `speed` picks a preset; gap_ms/pixel_ms override either value in place.
+fn ad_parse_speed(args: &Value) -> Result<Option<autodraw::Speed>, String> {
+    let preset = match args.get("speed") {
+        Some(Value::String(name)) => Some(
+            autodraw::Speed::preset(name)
+                .ok_or_else(|| format!("unknown speed {name:?}; use fast, balanced or careful"))?,
+        ),
+        Some(Value::Null) | None => None,
+        Some(_) => return Err("speed must be \"fast\", \"balanced\" or \"careful\"".to_string()),
+    };
+    let number = |name: &str| -> Result<Option<f64>, String> {
+        match args.get(name) {
+            None | Some(Value::Null) => Ok(None),
+            Some(value) => {
+                let number = value
+                    .as_f64()
+                    .ok_or_else(|| format!("{name} must be a number of milliseconds"))?;
+                if !number.is_finite() || !(0.0..=2000.0).contains(&number) {
+                    return Err(format!("{name} must be between 0 and 2000 ms"));
+                }
+                Ok(Some(number))
+            }
+        }
+    };
+    let gap = number("gap_ms")?;
+    let pixel = number("pixel_ms")?;
+    if gap.is_none() && pixel.is_none() {
+        return Ok(preset);
+    }
+    let base = preset
+        .or_else(autodraw::Speed::from_env)
+        .unwrap_or(autodraw::Speed::BALANCED);
+    Ok(Some(autodraw::Speed {
+        gap_ms: gap.unwrap_or(base.gap_ms),
+        pixel_ms: pixel.unwrap_or(base.pixel_ms),
+    }))
+}
+
+/// Apply a requested speed by restarting the helper when needed. The helper
+/// reads its timing once at startup, so this cannot be changed in place.
+fn ad_apply_speed(mcp: &mut McpState, args: &Value) -> Result<Option<String>, String> {
+    let Some(speed) = ad_parse_speed(args)? else {
+        return Ok(None);
+    };
+    if mcp.autodraw.speed() == Some(speed) && mcp.autodraw.client.is_some() {
+        return Ok(None);
+    }
+    let had_client = mcp.autodraw.client.is_some();
+    // Never kill the helper out from under a running layer.
+    if let Some(session) = mcp.autodraw.session_id.clone() {
+        if let Ok(client) = mcp.autodraw.client() {
+            if let Ok(state) = client.call("autodraw_get_session", json!({ "session_id": session }))
+            {
+                let drawing = state
+                    .get("last_job")
+                    .and_then(|job| job.get("state"))
+                    .and_then(Value::as_str)
+                    == Some("drawing");
+                if drawing {
+                    return Err(
+                        "AutoDraw is still drawing that layer; wait for it to finish before \
+                         changing the speed."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+    if !mcp.autodraw.request_speed(Some(speed)) {
+        return Ok(None);
+    }
+    if !had_client {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "speed set to {}; the AutoDraw helper was restarted to apply it.",
+        speed.describe()
+    )))
 }
 
 /// Call the helper, auto-approving the single approval prompt it can raise.
@@ -2331,6 +2441,23 @@ fn tool_specs() -> Vec<Value> {
                         "maximum": 8192,
                         "description": "Downscale the image so its longest side is at most this many pixels before drawing. Time scales with pixel count, so 0.71x the side is roughly 2x faster. 0 disables it."
                     },
+                    "speed": {
+                        "type": "string",
+                        "enum": ["fast", "balanced", "careful"],
+                        "description": "Stroke timing preset. fast = 2 ms between strokes and 0.5 ms per pixel (desktop paint apps such as Paint); balanced = 12 ms / 2 ms (default); careful = 40 ms / 6 ms for apps or games that drop input and skip strokes when drawn quickly, such as in-game drawing canvases. AutoDraw reads the timing at startup, so a change restarts the helper process; the applied values are reported in the result."
+                    },
+                    "gap_ms": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 2000,
+                        "description": "Pause in ms between disconnected strokes. Slower avoids skipped or merged strokes in games; overrides the speed preset."
+                    },
+                    "pixel_ms": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 2000,
+                        "description": "Pause in ms after each pixel along a continuous stroke. Overrides the speed preset."
+                    },
                     "window_id": {
                         "type": "integer",
                         "description": "Target drawing window from list_windows. Required to use screenshot-relative canvas coordinates."
@@ -2366,7 +2493,9 @@ fn tool_specs() -> Vec<Value> {
              review and continue. max_layers defaults to 1; max_layers=0 draws every pending layer \
              and requires auto_approve=true. If no session exists, pass image_path/image_base64 \
              and the image is prepared first. The target canvas must be in the foreground; the \
-             tool refuses to inject strokes into an unknown window.",
+             tool refuses to inject strokes into an unknown window. Speed is selectable with \
+             speed (fast/balanced/careful) or gap_ms/pixel_ms; slower timing is what makes \
+             in-game canvases and heavily loaded apps draw reliably.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2383,6 +2512,23 @@ fn tool_specs() -> Vec<Value> {
                         "minimum": 0,
                         "maximum": 8192,
                         "description": "Downscale a freshly prepared image so its longest side is at most this many pixels. 0 disables it."
+                    },
+                    "speed": {
+                        "type": "string",
+                        "enum": ["fast", "balanced", "careful"],
+                        "description": "Stroke timing preset: fast (2 ms gap / 0.5 ms per pixel, Paint-like apps), balanced (12 / 2, default) or careful (40 / 6, games and canvases that skip fast strokes). Changing it restarts the AutoDraw helper, which is safe between layers but waits if a layer is still drawing."
+                    },
+                    "gap_ms": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 2000,
+                        "description": "Pause in ms between disconnected strokes; overrides the preset's gap."
+                    },
+                    "pixel_ms": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 2000,
+                        "description": "Pause in ms after each pixel of a continuous stroke; overrides the preset's pixel value."
                     },
                     "window_id": {
                         "type": "integer",
