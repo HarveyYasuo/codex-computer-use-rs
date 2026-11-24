@@ -103,8 +103,14 @@ environment variables:
 | `AUTODRAW_PIXEL_MS` | Wait between connected pixels in milliseconds (default 1). |
 
 With `AUTODRAW_GAP_MS=2` and `AUTODRAW_PIXEL_MS=0.5` the same layer goes from
-95.9 s to 7.3 s (~30.2 -> 2.3 ms/px) with no visible gaps. `runtime/` keeps the
+95.9 s to 7.3 s (~30.2 -> 2.3 ms/px) with no visible gaps. The same startup
+also raises the process priority and disables Windows power throttling so the
+rate does not decay while the window is in the background. `runtime/` keeps the
 unpatched build for comparison; point `CUA_AUTODRAW_EXE` at either one.
+
+Tip for Paint: `Ctrl+A` selects the whole canvas and switches to the
+**selection** tool. After clearing a canvas that way, click the pencil again
+before drawing, or the strokes become a selection rectangle.
 
 ## Runtime configuration
 

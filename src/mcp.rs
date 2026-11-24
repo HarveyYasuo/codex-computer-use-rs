@@ -1099,7 +1099,11 @@ fn autodraw_run(app: &mut App, mcp: &mut McpState, args: &Value) -> Result<Vec<V
                 .as_str()
                 .ok_or_else(|| "AutoDraw reports a drawing job without a job id".to_string())?
                 .to_string();
-            let progress = ad_wait_job(mcp, &session, &job, wait_ms)?;
+            let guardian_window = args
+                .get("window_id")
+                .and_then(Value::as_i64)
+                .or(mcp.autodraw.window_id);
+            let progress = ad_wait_job(mcp, &session, &job, wait_ms, guardian_window)?;
             let progress_state = progress.get("state").and_then(Value::as_str).unwrap_or("");
             match progress_state {
                 "awaiting_review" => {
@@ -1196,7 +1200,7 @@ fn autodraw_run(app: &mut App, mcp: &mut McpState, args: &Value) -> Result<Vec<V
             .ok_or_else(|| "AutoDraw did not return a job id".to_string())?
             .to_string();
         mcp.autodraw.last_job = Some(job.clone());
-        let progress = ad_wait_job(mcp, &session, &job, wait_ms)?;
+        let progress = ad_wait_job(mcp, &session, &job, wait_ms, Some(window_id))?;
         let state = progress.get("state").and_then(Value::as_str).unwrap_or("");
         if state == "awaiting_review" {
             drawn += 1;
@@ -1316,12 +1320,35 @@ fn ad_wait_job(
     session: &str,
     job: &str,
     wait_ms: u64,
+    window_id: Option<i64>,
 ) -> Result<Value, String> {
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
     loop {
         if crate::interrupt::requested() {
             ad_cancel_job(mcp, session, job);
             return Err(crate::interrupt::STOP_MESSAGE.to_string());
+        }
+        // AutoDraw injects absolute mouse input. If the user raises another
+        // window over the canvas or Paint loses the foreground mid-layer, stop
+        // before the next stroke can land in that window.
+        if let Some(window_id) = window_id {
+            let Some(window) = sys::window_by_id_live(window_id) else {
+                ad_cancel_job(mcp, session, job);
+                return Err(format!(
+                    "the drawing window {window_id} disappeared while drawing; the layer was cancelled"
+                ));
+            };
+            if !sys::is_foreground(window.hwnd)
+                || ad_validate_canvas_surface(mcp, window_id).is_err()
+            {
+                ad_cancel_job(mcp, session, job);
+                return Err(
+                    "the drawing window lost the foreground or was covered while drawing; the \
+                     layer was cancelled so strokes cannot land in another window. Bring it back \
+                     and reconcile or start a new session."
+                        .to_string(),
+                );
+            }
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         let slice = remaining.min(Duration::from_millis(900));
