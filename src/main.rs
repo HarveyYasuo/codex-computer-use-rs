@@ -6,6 +6,7 @@
 //! (`desktop_*`) method families used by `@oai/cua`.
 
 mod audio;
+mod autodraw;
 mod capture;
 mod input;
 mod interrupt;
@@ -64,7 +65,8 @@ pub(crate) struct App {
 }
 
 impl App {
-    pub(crate) fn new() -> Self {        Self {
+    pub(crate) fn new() -> Self {
+        Self {
             uia: None,
             recorder: None,
             shots: std::collections::HashMap::new(),
@@ -160,7 +162,13 @@ fn main() {
         let id = request.id.unwrap_or(0);
         let budget_ms = request_budget(&request.meta);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            dispatch(&mut app, &request.method, &request.params, &request.meta, budget_ms)
+            dispatch(
+                &mut app,
+                &request.method,
+                &request.params,
+                &request.meta,
+                budget_ms,
+            )
         }));
         let response = match outcome {
             Ok(Ok(result)) => Response::ok(id, result),
@@ -172,7 +180,10 @@ fn main() {
                 error: Some("computer use requires approval".to_string()),
                 approval_request: Some(approval),
             },
-            Err(_) => Response::err(id, "computer-use helper panicked while handling the request"),
+            Err(_) => Response::err(
+                id,
+                "computer-use helper panicked while handling the request",
+            ),
         };
         match serde_json::to_string(&response) {
             Ok(encoded) => {
@@ -236,9 +247,7 @@ fn watch_parent(pid: u32) {
 }
 
 fn request_budget(meta: &Option<Value>) -> Option<u64> {
-    meta.as_ref()?
-        .get("x-oai-cua-request-budget-ms")?
-        .as_u64()
+    meta.as_ref()?.get("x-oai-cua-request-budget-ms")?.as_u64()
 }
 
 /// A dispatch failure: either a plain error or an approval prompt the client
@@ -320,8 +329,12 @@ fn dispatch_inner(
             let window = window_from_params(params)?;
             Ok(json!(window.to_protocol()))
         }
-        "get_window_state" => app.get_window_state(params, budget_ms).map_err(DispatchError::from),
-        "find_elements" => app.find_elements(params, budget_ms).map_err(DispatchError::from),
+        "get_window_state" => app
+            .get_window_state(params, budget_ms)
+            .map_err(DispatchError::from),
+        "find_elements" => app
+            .find_elements(params, budget_ms)
+            .map_err(DispatchError::from),
         "activate_window" => {
             let window = window_from_params(params)?;
             sys::activate(window.hwnd)?;
@@ -349,7 +362,10 @@ fn dispatch_inner(
             let window = window_from_params(params)?;
             let element_index = req_i64(params, "element_index")? as usize;
             let action = req_str(params, "action")?;
-            unit(app.uia()?.secondary_action(window.id, element_index, &action))
+            unit(
+                app.uia()?
+                    .secondary_action(window.id, element_index, &action),
+            )
         }
         "set_value" => {
             let window = window_from_params(params)?;
@@ -360,7 +376,9 @@ fn dispatch_inner(
         "launch_app" => app.launch_app(params, meta),
         "start_audio_recording" => {
             if !audio::enabled() {
-                return Err("computer audio is not enabled; set SKY_ENABLE_AUDIO=1".to_string().into());
+                return Err("computer audio is not enabled; set SKY_ENABLE_AUDIO=1"
+                    .to_string()
+                    .into());
             }
             if approved_apps(meta).as_deref() != Some("computer-audio") {
                 return Err(DispatchError::Approval(json!({
@@ -662,12 +680,19 @@ impl App {
         json!(entries)
     }
 
-    fn get_window_state(&mut self, params: &Value, budget_ms: Option<u64>) -> Result<Value, String> {
+    fn get_window_state(
+        &mut self,
+        params: &Value,
+        budget_ms: Option<u64>,
+    ) -> Result<Value, String> {
         let mut window = window_from_params(params)?;
         let include_screenshot = arg_bool(params, "include_screenshot").unwrap_or(true);
         let include_text = arg_bool(params, "include_text").unwrap_or(false);
         if !include_screenshot && !include_text {
-            return Err("get_window_state must request include_text, include_screenshot, or both".to_string());
+            return Err(
+                "get_window_state must request include_text, include_screenshot, or both"
+                    .to_string(),
+            );
         }
 
         prepare_window(&window)?;
@@ -699,13 +724,17 @@ impl App {
                 shot_origin(window.rect, capture.source_width, capture.source_height);
             self.last_capture_ms = capture_started.elapsed().as_millis() as u64;
             let visual_change = match self.visual.get(&window.id) {
-                Some((width, height, previous)) if *width == capture.width && *height == capture.height => {
+                Some((width, height, previous))
+                    if *width == capture.width && *height == capture.height =>
+                {
                     Some(capture::change_ratio(previous, &capture.signature))
                 }
                 _ => None,
             };
-            self.visual
-                .insert(window.id, (capture.width, capture.height, capture.signature.clone()));
+            self.visual.insert(
+                window.id,
+                (capture.width, capture.height, capture.signature.clone()),
+            );
             let shot = Shot {
                 id: "screenshot-0".to_string(),
                 origin_x,
@@ -766,7 +795,8 @@ impl App {
             screenshots,
             accessibility,
         };
-        serde_json::to_value(state).map_err(|error| format!("encoding window state failed: {error}"))
+        serde_json::to_value(state)
+            .map_err(|error| format!("encoding window state failed: {error}"))
     }
 
     /// Map a screenshot-relative point to absolute screen coordinates.
@@ -829,6 +859,66 @@ impl App {
         ))
     }
 
+    /// Map a screenshot-relative point to absolute screen coordinates using
+    /// the latest capture of a window. Used by the AutoDraw palette recipes.
+    pub(crate) fn screenshot_point(
+        &self,
+        window_id: i64,
+        x: f64,
+        y: f64,
+    ) -> Result<(i32, i32), String> {
+        let window = sys::window_by_id_live(window_id)
+            .ok_or_else(|| format!("window {window_id} is no longer available"))?;
+        self.screen_point(&window, x, y, None, "palette point")
+    }
+
+    /// Convert a screenshot-relative rectangle into absolute screen pixels.
+    /// Unlike mapping two corners this uses the capture scale directly, so a
+    /// canvas that is exactly as wide as the source image stays exact.
+    pub(crate) fn shot_rect_to_screen(
+        &self,
+        window_id: i64,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    ) -> Result<(i32, i32, i32, i32), String> {
+        let window = sys::window_by_id_live(window_id)
+            .ok_or_else(|| format!("window {window_id} is no longer available"))?;
+        let Some(shot) = self.shots.get(&window_id) else {
+            return Err(format!(
+                "no screenshot is cached for window {window_id}; call get_window_state first or pass coords:\"screen\""
+            ));
+        };
+        let frame_width = window.rect.right - window.rect.left;
+        let frame_height = window.rect.bottom - window.rect.top;
+        if frame_width != shot.frame_width || frame_height != shot.frame_height {
+            return Err(format!(
+                "the window was resized since the screenshot ({}x{} -> {}x{}); take a new screenshot",
+                shot.frame_width, shot.frame_height, frame_width, frame_height
+            ));
+        }
+        if x < 0.0 || y < 0.0 || width <= 0.0 || height <= 0.0 {
+            return Err("canvas coordinates must be non-negative with a positive size".to_string());
+        }
+        if x + width > f64::from(shot.width) + 0.5 || y + height > f64::from(shot.height) + 0.5 {
+            return Err(format!(
+                "canvas ({x:.0}, {y:.0}, {width:.0}x{height:.0}) is outside the screenshot ({}x{})",
+                shot.width, shot.height
+            ));
+        }
+        let dx = window.rect.left - shot.frame_left;
+        let dy = window.rect.top - shot.frame_top;
+        let origin_x = shot.origin_x + dx;
+        let origin_y = shot.origin_y + dy;
+        Ok((
+            origin_x + (x * shot.scale).round() as i32,
+            origin_y + (y * shot.scale).round() as i32,
+            (width * shot.scale).round().max(1.0) as i32,
+            (height * shot.scale).round().max(1.0) as i32,
+        ))
+    }
+
     /// Search the accessibility snapshot and return only matching elements.
     fn find_elements(&mut self, params: &Value, budget_ms: Option<u64>) -> Result<Value, String> {
         let mut window = window_from_params(params)?;
@@ -864,7 +954,9 @@ impl App {
                 .saturating_sub(2_500)
                 .clamp(800, 5_500),
         );
-        let snapshot = self.uia()?.snapshot(window.id, window.hwnd, true, walk_budget, true, true)?;
+        let snapshot =
+            self.uia()?
+                .snapshot(window.id, window.hwnd, true, walk_budget, true, true)?;
 
         let mut matches: Vec<Value> = Vec::new();
         for node in &snapshot.nodes {
@@ -900,7 +992,8 @@ impl App {
             }
         }
 
-        let mut role_counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        let mut role_counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
         for node in &snapshot.nodes {
             if node.index != usize::MAX {
                 *role_counts.entry(node.role.clone()).or_insert(0) += 1;
@@ -1000,13 +1093,21 @@ impl App {
         let scroll_x = arg_f64(params, "scrollX").unwrap_or(0.0);
         let scroll_y = arg_f64(params, "scrollY").unwrap_or(0.0);
         let action = if scroll_y.abs() >= scroll_x.abs() {
-            if scroll_y >= 0.0 { "Scroll Down" } else { "Scroll Up" }
+            if scroll_y >= 0.0 {
+                "Scroll Down"
+            } else {
+                "Scroll Up"
+            }
         } else if scroll_x >= 0.0 {
             "Scroll Right"
         } else {
             "Scroll Left"
         };
-        if self.uia()?.secondary_action(window.id, index, action).is_ok() {
+        if self
+            .uia()?
+            .secondary_action(window.id, index, action)
+            .is_ok()
+        {
             return Ok(Value::Null);
         }
         // Fall back to a wheel event over the element's centre.
@@ -1017,7 +1118,9 @@ impl App {
             || node.rect.left <= -30_000
             || node.rect.top <= -30_000
         {
-            return Err(format!("element_index {index} is offscreen or has no scrollable bounds").into());
+            return Err(
+                format!("element_index {index} is offscreen or has no scrollable bounds").into(),
+            );
         }
         let screen_x = node.rect.left + (node.rect.right - node.rect.left) / 2;
         let screen_y = node.rect.top + (node.rect.bottom - node.rect.top) / 2;
@@ -1032,8 +1135,15 @@ impl App {
         let to_x = req_f64(params, "to_x")?;
         let to_y = req_f64(params, "to_y")?;
         let screenshot_id = arg_str(params, "screenshotId");
-        let (sx, sy) = self.screen_point(&window, from_x, from_y, screenshot_id.as_deref(), "drag start")?;
-        let (ex, ey) = self.screen_point(&window, to_x, to_y, screenshot_id.as_deref(), "drag end")?;
+        let (sx, sy) = self.screen_point(
+            &window,
+            from_x,
+            from_y,
+            screenshot_id.as_deref(),
+            "drag start",
+        )?;
+        let (ex, ey) =
+            self.screen_point(&window, to_x, to_y, screenshot_id.as_deref(), "drag end")?;
         sys::activate(window.hwnd)?;
         unit(input::drag((sx, sy), (ex, ey), 200))
     }
@@ -1046,12 +1156,16 @@ impl App {
             .and_then(Value::as_array)
             .ok_or_else(|| "points is required and must be an array of [x, y] pairs".to_string())?;
         if raw.len() < 2 {
-            return Err("points must contain at least two [x, y] pairs".to_string().into());
+            return Err("points must contain at least two [x, y] pairs"
+                .to_string()
+                .into());
         }
         if raw.len() > 2_000 {
             return Err("points is limited to 2000 entries".to_string().into());
         }
-        let duration_ms = arg_i64(params, "duration_ms").unwrap_or(400).clamp(80, 5_000) as u64;
+        let duration_ms = arg_i64(params, "duration_ms")
+            .unwrap_or(400)
+            .clamp(80, 5_000) as u64;
         let screenshot_id = arg_str(params, "screenshotId");
 
         let mut screen_points = Vec::with_capacity(raw.len());
@@ -1176,7 +1290,9 @@ fn display_name_for(app: &str) -> String {
     let stem = name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name);
     let mut chars = stem.chars();
     match chars.next() {
-        Some(first) if !stem.is_empty() => first.to_uppercase().collect::<String>() + chars.as_str(),
+        Some(first) if !stem.is_empty() => {
+            first.to_uppercase().collect::<String>() + chars.as_str()
+        }
         _ => app.to_string(),
     }
 }
@@ -1189,21 +1305,38 @@ mod tests {
     fn display_names_are_readable() {
         assert_eq!(display_name_for("notepad.exe"), "Notepad");
         assert_eq!(display_name_for("process:msedge.exe"), "Msedge");
-        assert_eq!(display_name_for(r"C:\Program Files\App\chrome.exe"), "Chrome");
+        assert_eq!(
+            display_name_for(r"C:\Program Files\App\chrome.exe"),
+            "Chrome"
+        );
         assert_eq!(display_name_for(""), "");
     }
 
     #[test]
     fn app_hints_normalize_process_and_paths() {
-        assert_eq!(app_hint("process:notepad.exe"), Some("notepad.exe".to_string()));
-        assert_eq!(app_hint(r"C:\Windows\notepad.exe"), Some("notepad.exe".to_string()));
-        assert_eq!(app_hint(r"C:\Menu\Calculator.lnk"), Some("calculator".to_string()));
+        assert_eq!(
+            app_hint("process:notepad.exe"),
+            Some("notepad.exe".to_string())
+        );
+        assert_eq!(
+            app_hint(r"C:\Windows\notepad.exe"),
+            Some("notepad.exe".to_string())
+        );
+        assert_eq!(
+            app_hint(r"C:\Menu\Calculator.lnk"),
+            Some("calculator".to_string())
+        );
         assert_eq!(app_hint("Calculator"), None);
     }
 
     #[test]
     fn shot_origin_centers_the_capture_in_the_frame() {
-        let rect = RECT { left: 100, top: 200, right: 1100, bottom: 800 };
+        let rect = RECT {
+            left: 100,
+            top: 200,
+            right: 1100,
+            bottom: 800,
+        };
         assert_eq!(shot_origin(rect, 984, 584), (108, 208));
         assert_eq!(shot_origin(rect, 1000, 600), (100, 200));
         assert_eq!(shot_origin(rect, 1200, 700), (100, 200));
@@ -1226,5 +1359,3 @@ mod tests {
         assert_eq!(approved_apps(&meta), None);
     }
 }
-
-

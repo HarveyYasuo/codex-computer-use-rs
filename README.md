@@ -193,6 +193,17 @@ windows, read state, act, and verify.
 | `computer_use_desktop_click` / `_type_text` / `_press_key` / `_scroll` / `_drag` | Whole-screen input |
 | `computer_use_record_audio` | WASAPI loopback recording (WAV path) |
 | `computer_use_stats` | Call counts, capture/tree time and dedupe savings |
+| `autodraw_begin` | Load + quantize an image, map the target canvas |
+| `autodraw_run` | Select each layer color, draw one layer, wait for it |
+| `autodraw_review` | Record the mandatory per-layer review |
+| `autodraw_status` / `autodraw_cancel` | Session state, next step, cancellation |
+| `autodraw_call` | Raw passthrough to any `autodraw_*` MCP tool |
+
+`autodraw_*` is the bundled [AutoDraw](extensions/autodraw/README.md) extension:
+it turns an image into quantized color layers and draws them with optimized
+strokes instead of a `drag_path` polyline. It is exposed by the same MCP server;
+see [extensions/autodraw/README.md](extensions/autodraw/README.md) for the
+runtime sync script, palette recipes and the review contract.
 
 Notes:
 
@@ -230,6 +241,14 @@ Notes:
 - `drag_path` samples one stroke every ~5 px, spreads those moves over
   `duration_ms` and reports the move count and real elapsed time. A circle is a
   single call with ~240 pointer moves instead of two dozen `drag` calls.
+- `autodraw_begin`/`autodraw_run` refuse to start when another window covers the
+  image rectangle: AutoDraw injects raw mouse input at canvas + pixel offsets, so
+  an overlapping window would silently receive the strokes. Coordinates are
+  screenshot-relative by default; use `coords: "screen"` for physical pixels.
+- AutoDraw requires a manual review after every layer; `autodraw_run` stops at
+  `awaiting_review` unless `auto_approve: true` is passed. Palette selection for
+  Paint uses real accessible swatches and deliberate delays because Paint can
+  freeze when synthetic UI events arrive too quickly.
 - Tool calls are the user's consent: the MCP layer auto-approves the single
   approval prompt the helper raises for `launch_app` and computer audio.
 - `codemode: false` is recommended so OpenCode passes screenshots to the model
@@ -255,6 +274,7 @@ Notes:
 | `input.rs` | `SetCursorPos` + `SendInput` mouse/keyboard, key-chord parser, verified clipboard paste |
 | `audio.rs` | WASAPI loopback capture resampled to 24 kHz stereo 16-bit WAV |
 | `interrupt.rs` | low-level keyboard hook for the physical Escape interrupt |
+| `autodraw.rs` | AutoDraw MCP child process: JSON-RPC client, runtime discovery, per-process state dir |
 | `mcp.rs` | MCP stdio server (`--mcp`): tool schemas, image content blocks, auto-approval |
 
 ### Fidelity notes
@@ -319,6 +339,11 @@ information and the same `[ID: n]` element indexing used by
 ```powershell
 cargo test          # protocol, key parsing, coordinate and naming helpers
 ```
+
+The AutoDraw extension adds unit tests for hex parsing, nearest-swatch
+selection, content-addressed uploads, palette-recipe shapes, placeholder
+binding and review persistence. Its live flow is exercised manually against
+Paint (prepare → draw → review) because it depends on the real desktop.
 
 Manual protocol smoke tests live outside the repository and exercise
 window enumeration, screenshots, tree snapshots, click/type/paste round-trips,

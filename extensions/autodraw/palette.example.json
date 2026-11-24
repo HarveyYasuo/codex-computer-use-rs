@@ -1,0 +1,48 @@
+{
+  "name": "MS Paint - Editar colores (hex)",
+  "notes": "Example only: replace the coordinates with values from your own get_window_state screenshot of Paint. Coordinates are screenshot-relative because autodraw_run defaults to coords=\"screenshot\".",
+  "steps": [
+    {
+      "action": "click",
+      "x": 1050,
+      "y": 108,
+      "count": 1,
+      "button": "left"
+    },
+    {
+      "action": "wait",
+      "ms": 900
+    },
+    {
+      "action": "click",
+      "x": 640,
+      "y": 470,
+      "count": 3,
+      "button": "left"
+    },
+    {
+      "action": "key",
+      "keys": "Control_L+a"
+    },
+    {
+      "action": "type",
+      "text": "{hex}"
+    },
+    {
+      "action": "key",
+      "keys": "Return"
+    },
+    {
+      "action": "wait",
+      "ms": 600
+    },
+    {
+      "action": "key",
+      "keys": "Return"
+    },
+    {
+      "action": "wait",
+      "ms": 500
+    }
+  ]
+}

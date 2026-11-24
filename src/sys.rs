@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use windows::core::{BOOL, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HGLOBAL, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
+use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     SetClipboardData,
@@ -18,14 +19,17 @@ use windows::Win32::System::Threading::{
     AttachThreadInput, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow,
+    BringWindowToTop, EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow, ShowWindow,
-    GA_ROOT, GWL_EXSTYLE, SW_RESTORE, SW_SHOWNORMAL, WS_EX_TOOLWINDOW,
+    WindowFromPoint, GA_ROOT, GWL_EXSTYLE, GW_HWNDNEXT, SW_RESTORE, SW_SHOWNORMAL,
+    WS_EX_TOOLWINDOW,
 };
 
 pub const EXCLUDED_CLASSES: &[&str] = &[
@@ -69,7 +73,11 @@ impl WindowInfo {
         crate::protocol::Window {
             app: self.app.clone(),
             id: self.id,
-            title: if self.title.is_empty() { None } else { Some(self.title.clone()) },
+            title: if self.title.is_empty() {
+                None
+            } else {
+                Some(self.title.clone())
+            },
         }
     }
 }
@@ -201,7 +209,10 @@ pub fn is_usable_window(hwnd: HWND) -> bool {
         return false;
     }
     let exe = process_exe(pid)
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+        .and_then(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        })
         .unwrap_or_default();
     if EXCLUDED_PROCESSES.contains(&exe.as_str()) {
         return false;
@@ -314,12 +325,17 @@ pub fn virtual_screen_rect() -> RECT {
             GetSystemMetrics(SM_CYVIRTUALSCREEN),
         )
     };
-    RECT { left: x, top: y, right: x + w.max(1), bottom: y + h.max(1) }
+    RECT {
+        left: x,
+        top: y,
+        right: x + w.max(1),
+        bottom: y + h.max(1),
+    }
 }
 
 pub fn primary_monitor() -> isize {
-    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
     use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
     unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY).0 as isize }
 }
 
@@ -343,7 +359,9 @@ pub fn activate(hwnd: HWND) -> Result<(), String> {
         loop {
             let fg = GetForegroundWindow();
             let fg_tid = GetWindowThreadProcessId(fg, None);
-            let attached = fg_tid != 0 && fg_tid != own_tid && AttachThreadInput(own_tid, fg_tid, true).as_bool();
+            let attached = fg_tid != 0
+                && fg_tid != own_tid
+                && AttachThreadInput(own_tid, fg_tid, true).as_bool();
             let _ = SetForegroundWindow(hwnd);
             let _ = BringWindowToTop(hwnd);
             let _ = SetActiveWindow(hwnd);
@@ -379,6 +397,53 @@ fn foreground_is(hwnd: HWND) -> bool {
 /// Whether this window (or one of its popups) currently owns the foreground.
 pub fn is_foreground(hwnd: HWND) -> bool {
     foreground_is(hwnd)
+}
+
+/// Resolve the top-level window that owns a screen point, ignoring windows
+/// owned by `skip_pid`. The computer-use overlay is a topmost click-through
+/// window, so it must not be mistaken for the surface that will receive input.
+pub fn window_at_point_skipping(x: i32, y: i32, skip_pid: u32) -> Option<WindowInfo> {
+    unsafe {
+        let mut hwnd = WindowFromPoint(POINT { x, y });
+        let mut guard = 0;
+        while !hwnd.0.is_null() && guard < 64 {
+            let root = GetAncestor(hwnd, GA_ROOT);
+            let target = if root.0.is_null() { hwnd } else { root };
+            if let Some(info) = describe(target) {
+                if skip_pid == 0 || info.pid != skip_pid {
+                    return Some(info);
+                }
+            }
+            let Ok(next) = GetWindow(target, GW_HWNDNEXT) else {
+                break;
+            };
+            hwnd = next;
+            guard += 1;
+        }
+        None
+    }
+}
+
+/// Read one physical screen pixel. Used to sample the real Paint swatches so
+/// the nearest-color mapping matches the installed theme, not a hard-coded
+/// table.
+pub fn pixel_color(x: i32, y: i32) -> Option<(u8, u8, u8)> {
+    unsafe {
+        let hdc = GetDC(None);
+        if hdc.is_invalid() {
+            return None;
+        }
+        let color = GetPixel(hdc, x, y);
+        let _ = ReleaseDC(None, hdc);
+        if color.0 == u32::MAX {
+            return None;
+        }
+        Some((
+            (color.0 & 0xff) as u8,
+            ((color.0 >> 8) & 0xff) as u8,
+            ((color.0 >> 16) & 0xff) as u8,
+        ))
+    }
 }
 
 pub fn is_minimized(hwnd: HWND) -> bool {
@@ -488,12 +553,18 @@ fn scan_lnk(dir: &Path, out: &mut Vec<ShellApp>, depth: usize) {
     if depth > 6 {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
             scan_lnk(&path, out, depth + 1);
-        } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+        {
             let name = path
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
@@ -522,4 +593,3 @@ pub fn shell_apps() -> &'static Vec<ShellApp> {
         out
     })
 }
-
