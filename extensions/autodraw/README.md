@@ -86,6 +86,26 @@ layer is actually complete.
 - The AutoDraw child runs in a job object with `KILL_ON_JOB_CLOSE`, so a crashed
   server cannot leave an orphaned drawer moving the mouse.
 
+## Speed
+
+AutoDraw waits once per pixel and again per disconnected-pixel gap. The gap
+wait is `ClickDelay * 2500` Stopwatch ticks and the pixel wait goes through
+`Task.Delay`, so Windows' ~15.6 ms timer resolution dominates: roughly 25-30 ms
+per pixel on a fresh process.
+
+The local runtime in `runtime-fast/` is built from the AutoDraw source with two
+changes: it calls `timeBeginPeriod(1)` at MCP startup and reads two optional
+environment variables:
+
+| Variable | Effect |
+| --- | --- |
+| `AUTODRAW_GAP_MS` | Wait between disconnected pixels in milliseconds (default ~150). |
+| `AUTODRAW_PIXEL_MS` | Wait between connected pixels in milliseconds (default 1). |
+
+With `AUTODRAW_GAP_MS=2` and `AUTODRAW_PIXEL_MS=0.5` the same layer goes from
+95.9 s to 7.3 s (~30.2 -> 2.3 ms/px) with no visible gaps. `runtime/` keeps the
+unpatched build for comparison; point `CUA_AUTODRAW_EXE` at either one.
+
 ## Runtime configuration
 
 | Variable | Purpose |
