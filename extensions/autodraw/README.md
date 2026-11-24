@@ -89,6 +89,19 @@ AutoDraw draws with the *active brush*: strokes are canvas + pixel offsets, so a
 brush (or a proportionally smaller `color_count`) to finish in reasonable time.
 Select the brush once in the drawing app; the palette recipe only changes color.
 
+## Stopping a drawing
+
+- **Left Alt** is AutoDraw's own stop hotkey (`Keybind_StopDrawing`). It
+  cancels the layer immediately, but the layer stays partial: the session goes
+  to `recovery_required` and the layer is never replayed.
+- **Escape** cancels the current MCP request; the computer-use server also
+  sends `autodraw_cancel` so AutoDraw stops instead of drawing on.
+- `autodraw_cancel` is the explicit tool equivalent.
+
+After a stop, inspect the canvas. If the layer is genuinely complete, call
+`autodraw_review {reconcile:true}`; if it is partial, start a new session
+instead of approving it.
+
 ## Safety
 
 AutoDraw injects raw mouse input at `canvas + pixel offset`, so the server guards

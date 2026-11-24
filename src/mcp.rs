@@ -1137,6 +1137,9 @@ fn autodraw_run(app: &mut App, mcp: &mut McpState, args: &Value) -> Result<Vec<V
         if max_layers != 0 && drawn >= max_layers as usize {
             break;
         }
+        if crate::interrupt::requested() {
+            return Err(crate::interrupt::STOP_MESSAGE.to_string());
+        }
 
         let Some((index, layer)) = mcp
             .autodraw
@@ -1318,6 +1321,10 @@ fn ad_wait_job(
 ) -> Result<Value, String> {
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
     loop {
+        if crate::interrupt::requested() {
+            ad_cancel_job(mcp, session, job);
+            return Err(crate::interrupt::STOP_MESSAGE.to_string());
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         let slice = remaining.min(Duration::from_millis(900));
         let timeout = slice.as_millis().min(1000) as u64;
@@ -1337,6 +1344,17 @@ fn ad_wait_job(
             return Ok(progress);
         }
         thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The physical Escape key stops the whole request; AutoDraw is a separate
+/// process, so ask it to release the mouse instead of leaving it drawing.
+fn ad_cancel_job(mcp: &mut McpState, session: &str, job: &str) {
+    if let Ok(client) = mcp.autodraw.client() {
+        let _ = client.call(
+            "autodraw_cancel",
+            json!({ "session_id": session, "job_id": job }),
+        );
     }
 }
 
@@ -1669,6 +1687,9 @@ fn ad_run_palette_steps(
     let settle = ad_i64(args, "settle_ms", if paint { 500 } else { 300 }, 0, 5_000)? as u64;
     let hex = color.trim_start_matches('#');
     for step in steps {
+        if crate::interrupt::requested() {
+            return Err(crate::interrupt::STOP_MESSAGE.to_string());
+        }
         let action = step
             .get("action")
             .and_then(Value::as_str)
@@ -2799,8 +2820,9 @@ fn tool_specs() -> Vec<Value> {
         ),
         tool(
             "autodraw_cancel",
-            "Request cancellation of the running AutoDraw layer. AutoDraw releases the mouse in a \
-             finally block; progress may remain uncertain and require reconciliation.",
+            "Request cancellation of the running AutoDraw layer. AutoDraw also stops on its own \
+             Left Alt hotkey (which leaves the layer partial). Cancellation releases the mouse in \
+             a finally block; progress may remain uncertain and require reconciliation.",
             json!({
                 "type": "object",
                 "properties": {
