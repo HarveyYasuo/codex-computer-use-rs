@@ -292,7 +292,7 @@ pub(crate) fn dispatch(
         ));
     }
     crate::overlay::touch();
-    crate::interrupt::begin_request();
+    let _request = crate::interrupt::RequestGuard::begin();
     if matches!(
         method,
         "drag" | "drag_path" | "type_text" | "press_key" | "desktop_mouse_down"
@@ -302,7 +302,6 @@ pub(crate) fn dispatch(
     let started = Instant::now();
     let result = dispatch_inner(app, method, params, meta, budget_ms);
     let total_ms = started.elapsed().as_millis() as u64;
-    crate::interrupt::end_request();
     crate::overlay::touch();
 
     app.stats_calls += 1;
@@ -350,6 +349,7 @@ fn dispatch_inner(
         "find_elements" => app
             .find_elements(params, budget_ms)
             .map_err(DispatchError::from),
+        "wait_for" => app.wait_for(params).map_err(DispatchError::from),
         "activate_window" => {
             let window = window_from_params(params)?;
             sys::activate(window.hwnd)?;
@@ -841,6 +841,50 @@ impl App {
         };
         serde_json::to_value(state)
             .map_err(|error| format!("encoding window state failed: {error}"))
+    }
+
+    fn wait_for(&mut self, params: &Value) -> Result<Value, String> {
+        let mut window = window_from_params(params)?;
+        let text = arg_str(params, "text");
+        let role = arg_str(params, "role");
+        if text.as_deref().is_none_or(|value| value.trim().is_empty())
+            && role.as_deref().is_none_or(|value| value.trim().is_empty())
+        {
+            return Err("wait_for requires non-empty text and/or role".to_string());
+        }
+        let condition = uia::WaitCondition::parse(&req_str(params, "condition")?)?;
+        let timeout_ms = arg_i64(params, "timeout_ms").unwrap_or(5_000).clamp(1, 12_000);
+        prepare_window(&window)?;
+        if let Some(fresh) = sys::window_by_id_live(window.id) {
+            window = fresh;
+        }
+        let waited = self.uia()?.wait_for(
+            window.id,
+            window.hwnd,
+            text.as_deref().filter(|value| !value.trim().is_empty()),
+            role.as_deref().filter(|value| !value.trim().is_empty()),
+            condition,
+            Duration::from_millis(timeout_ms as u64),
+        )?;
+        let element = waited.element.map(|node| {
+            json!({
+                "element_index": node.index,
+                "role": node.role,
+                "name": node.name,
+                "value": node.value,
+            })
+        });
+        let element_index = element
+            .as_ref()
+            .and_then(|node| node.get("element_index"))
+            .cloned();
+        Ok(json!({
+            "matched": waited.matched,
+            "elapsed_ms": waited.elapsed_ms,
+            "element": element,
+            "element_index": element_index,
+            "snapshot_replaced": waited.snapshot_replaced,
+        }))
     }
 
     /// Map a screenshot-relative point to absolute screen coordinates.

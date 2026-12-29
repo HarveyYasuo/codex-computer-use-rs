@@ -67,10 +67,81 @@ pub struct Node {
 pub struct Snapshot {
     pub tree: String,
     pub nodes: Vec<Node>,
+    pub truncated: bool,
     pub focused_element: Option<String>,
     pub selected_text: Option<String>,
     pub selected_elements: Option<Vec<String>>,
     pub document_text: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitCondition {
+    Appears,
+    Disappears,
+    ValueChanges,
+}
+
+impl WaitCondition {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "appears" => Ok(Self::Appears),
+            "disappears" => Ok(Self::Disappears),
+            "value_changes" => Ok(Self::ValueChanges),
+            _ => Err("condition must be appears, disappears, or value_changes".to_string()),
+        }
+    }
+}
+
+pub struct WaitResult {
+    pub matched: bool,
+    pub elapsed_ms: u64,
+    pub element: Option<Node>,
+    pub snapshot_replaced: bool,
+}
+
+fn find_wait_match<'a>(nodes: &'a [Node], text: Option<&str>, role: Option<&str>) -> Option<&'a Node> {
+    nodes.iter().find(|node| {
+        let role_matches = role.is_none_or(|role| node.role.eq_ignore_ascii_case(role.trim()));
+        let text_matches = text.is_none_or(|text| {
+            let query = text.trim().to_lowercase();
+            node.name.to_lowercase().contains(&query)
+                || node.value.to_lowercase().contains(&query)
+                || node.description.to_lowercase().contains(&query)
+        });
+        role_matches && text_matches
+    })
+}
+
+fn find_same_wait_element<'a>(nodes: &'a [Node], old: &Node) -> Option<&'a Node> {
+    nodes.iter().find(|node| {
+        if !old.automation_id.is_empty() {
+            node.role == old.role && node.automation_id == old.automation_id
+        } else {
+            node.role == old.role && node.name == old.name && node.depth == old.depth
+        }
+    })
+}
+
+fn find_changed_wait_element<'a>(nodes: &'a [Node], old: &Node) -> Option<&'a Node> {
+    find_same_wait_element(nodes, old).filter(|node| node.value != old.value)
+}
+
+fn wait_condition_satisfied(
+    condition: WaitCondition,
+    snapshot_complete: bool,
+    found: bool,
+    value_changed: bool,
+) -> bool {
+    match condition {
+        WaitCondition::Appears => found,
+        WaitCondition::Disappears => snapshot_complete && !found,
+        WaitCondition::ValueChanges => value_changed,
+    }
+}
+
+fn check_wait_interrupt() -> Result<(), String> {
+    crate::interrupt::stop_message_if_requested()
+        .map_or(Ok(()), |message| Err(message.to_string()))
 }
 
 pub struct Uia {
@@ -306,11 +377,85 @@ impl Uia {
         Ok(Snapshot {
             tree: text,
             nodes,
+            truncated,
             focused_element,
             selected_text,
             selected_elements,
             document_text,
         })
+    }
+
+    /// Poll UI Automation locally; every poll replaces this window's cached indices.
+    pub fn wait_for(
+        &mut self,
+        window_id: i64,
+        hwnd: HWND,
+        text: Option<&str>,
+        role: Option<&str>,
+        condition: WaitCondition,
+        timeout: std::time::Duration,
+    ) -> Result<WaitResult, String> {
+        let started = std::time::Instant::now();
+        let deadline = started + timeout;
+        let mut snapshot_replaced = self.snapshots.contains_key(&window_id);
+        let mut first = true;
+        let mut baseline: Option<Node> = None;
+
+        loop {
+            check_wait_interrupt()?;
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let walk_budget = remaining.min(std::time::Duration::from_millis(75))
+                .max(std::time::Duration::from_millis(1));
+            let snapshot = match self.snapshot(window_id, hwnd, false, walk_budget, true, true) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    check_wait_interrupt()?;
+                    return Err(error);
+                }
+            };
+            snapshot_replaced |= !first;
+            first = false;
+            check_wait_interrupt()?;
+
+            let found = find_wait_match(&snapshot.nodes, text, role);
+            if condition == WaitCondition::ValueChanges && baseline.is_none() {
+                baseline = found.cloned();
+            }
+            let changed = baseline.as_ref().and_then(|old| {
+                find_changed_wait_element(&snapshot.nodes, old)
+            });
+            let satisfied = wait_condition_satisfied(
+                condition,
+                !snapshot.truncated,
+                found.is_some(),
+                changed.is_some(),
+            );
+            if satisfied {
+                let element = match condition {
+                    WaitCondition::Appears => found.cloned(),
+                    WaitCondition::ValueChanges => changed.cloned(),
+                    WaitCondition::Disappears => None,
+                };
+                return Ok(WaitResult {
+                    matched: true,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    element,
+                    snapshot_replaced,
+                });
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(WaitResult {
+                    matched: false,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    element: None,
+                    snapshot_replaced,
+                });
+            }
+            let pause = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .min(std::time::Duration::from_millis(75));
+            std::thread::sleep(pause);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -324,9 +469,12 @@ impl Uia {
         deadline: &mut Option<std::time::Instant>,
     ) -> Option<usize> {
         if *budget == 0 || depth > MAX_DEPTH || deadline.is_none() {
+            if *budget == 0 || depth > MAX_DEPTH {
+                *deadline = None;
+            }
             return None;
         }
-        if crate::interrupt::requested() {
+        if check_wait_interrupt().is_err() {
             *deadline = None;
             return None;
         }
@@ -338,12 +486,21 @@ impl Uia {
         }
         *budget -= 1;
         let node = self.describe_node(element, depth, 0, include_text);
+        if check_wait_interrupt().is_err() {
+            *deadline = None;
+            return None;
+        }
 
         let all_children = self.children(element);
+        if check_wait_interrupt().is_err() {
+            *deadline = None;
+            return None;
+        }
         let allowed = all_children.len().min(*budget);
         let mut children = Vec::new();
         for child in all_children.iter().take(allowed) {
-            if deadline.is_none() {
+            if deadline.is_none() || check_wait_interrupt().is_err() {
+                *deadline = None;
                 break;
             }
             if let Some(index) = self.collect(child, depth + 1, raw, budget, include_text, deadline) {
@@ -386,9 +543,15 @@ impl Uia {
 
     fn children(&self, element: &IUIAutomationElement) -> Vec<IUIAutomationElement> {
         let mut out = Vec::new();
+        if crate::interrupt::requested() {
+            return out;
+        }
         let mut current =
             unsafe { self.walker.GetFirstChildElementBuildCache(element, &self.cache) }.ok();
         while let Some(child) = current {
+            if crate::interrupt::requested() {
+                break;
+            }
             out.push(child.clone());
             if out.len() >= MAX_NODES {
                 break;
@@ -882,4 +1045,54 @@ fn clamp(value: &str, limit: usize) -> String {
 
 fn escape(value: &str) -> String {
     value.replace('\r', " ").replace('\n', "\\n")
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+
+    fn node(role: &str, name: &str, value: &str) -> Node {
+        Node {
+            index: 4,
+            depth: 2,
+            role: role.to_string(),
+            name: name.to_string(),
+            automation_id: "display".to_string(),
+            value: value.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn matches_text_and_role_case_insensitively() {
+        let nodes = vec![node("text field", "Display", "46")];
+        assert!(find_wait_match(&nodes, Some("display"), Some("TEXT FIELD")).is_some());
+        assert!(find_wait_match(&nodes, Some("missing"), Some("text field")).is_none());
+    }
+
+    #[test]
+    fn covers_appears_and_disappears_conditions() {
+        assert!(wait_condition_satisfied(WaitCondition::Appears, false, true, false));
+        assert!(!wait_condition_satisfied(WaitCondition::Disappears, false, false, false));
+        assert!(wait_condition_satisfied(WaitCondition::Disappears, true, false, false));
+        assert!(!wait_condition_satisfied(WaitCondition::Disappears, true, true, false));
+    }
+
+    #[test]
+    fn value_changes_compares_against_the_initial_value() {
+        let old = node("text field", "Display", "12");
+        let same = node("text field", "Display", "12");
+        let changed = node("text field", "Display", "46");
+        assert!(find_changed_wait_element(&[same], &old).is_none());
+        assert_eq!(find_changed_wait_element(&[changed], &old).unwrap().value, "46");
+        assert!(wait_condition_satisfied(WaitCondition::ValueChanges, true, true, true));
+    }
+
+    #[test]
+    fn parses_only_supported_conditions() {
+        assert_eq!(WaitCondition::parse("appears").unwrap(), WaitCondition::Appears);
+        assert_eq!(WaitCondition::parse("disappears").unwrap(), WaitCondition::Disappears);
+        assert_eq!(WaitCondition::parse("value_changes").unwrap(), WaitCondition::ValueChanges);
+        assert!(WaitCondition::parse("changes").is_err());
+    }
 }

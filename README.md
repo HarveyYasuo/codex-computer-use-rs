@@ -180,6 +180,7 @@ windows, read state, act, and verify.
 | --- | --- |
 | `computer_use_list_windows` | Enumerate targetable windows with HWNDs |
 | `computer_use_get_window_state` | Screenshot (image block) + accessibility tree |
+| `computer_use_wait_for` | Wait locally for a UI Automation element to appear, disappear, or change value |
 | `computer_use_activate_window` | Restore/raise a window |
 | `computer_use_click` | Click by `element_index` or screenshot coordinates |
 | `computer_use_type_text` | Type text (clipboard paste with fallback) |
@@ -207,6 +208,17 @@ the colour and brush with the computer-use tools before each layer. See
 sync script and the review contract.
 
 Notes:
+
+- `wait_for` accepts `window_id`, `condition` (`appears`, `disappears` or
+  `value_changes`), and at least one of `text` or `role`. It polls UI Automation
+  locally, without screenshots, with a 5,000 ms default timeout and a 12,000 ms
+  maximum. Physical Escape cancels the wait. The response reports `matched`,
+  `elapsed_ms`, the matched element and its current `element_index`, and whether
+  `snapshot_replaced` is true. A returned index is valid for an immediate
+  `click_element`; repeated polls replace the window's cached UIA snapshot, and
+  the result reports that replacement. `value_changes` compares with the
+  selected element's value from the first poll. A truncated/incomplete tree
+  cannot satisfy `disappears`.
 
 - `get_window_state` accepts `detail` (`both` | `screenshot` | `tree`, default `both`),
   `compact` (default `true`), `visible_only` (default `true`), `dedupe` (default

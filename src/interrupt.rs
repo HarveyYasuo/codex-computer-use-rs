@@ -46,7 +46,7 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 /// In MCP mode the process must stay alive so the client keeps its tool list;
 /// Escape raises a one-shot interrupt instead of terminating the server.
 static MCP_MODE: AtomicBool = AtomicBool::new(false);
-static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
 static INTERRUPT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static INTERRUPT_AT_MS: AtomicU64 = AtomicU64::new(0);
 static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -69,7 +69,7 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
             let injected = info.flags.contains(LLKHF_INJECTED);
             if !injected && info.vkCode == VK_ESCAPE.0 as u32 {
                 if MCP_MODE.load(Ordering::SeqCst) {
-                    if IN_FLIGHT.load(Ordering::SeqCst) {
+                    if IN_FLIGHT.load(Ordering::SeqCst) != 0 {
                         *INTERRUPT_SESSION.lock().unwrap() = ACTIVE_SESSION.lock().unwrap().clone();
                         INTERRUPT_AT_MS.store(now_ms(), Ordering::SeqCst);
                         INTERRUPT_ACTIVE.store(true, Ordering::SeqCst);
@@ -110,11 +110,34 @@ pub fn set_active_session(session: Option<&str>) {
 }
 
 pub fn begin_request() {
-    IN_FLIGHT.store(true, Ordering::SeqCst);
+    IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
 }
 
 pub fn end_request() {
-    IN_FLIGHT.store(false, Ordering::SeqCst);
+    let _ = IN_FLIGHT.try_update(Ordering::SeqCst, Ordering::SeqCst, |active| {
+        Some(active.saturating_sub(1))
+    });
+}
+
+/// Keep physical Escape armed for this scope, including every early return.
+pub struct RequestGuard;
+
+impl RequestGuard {
+    pub fn begin() -> Self {
+        begin_request();
+        Self
+    }
+}
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        end_request();
+    }
+}
+
+/// Return the standard cancellation response while an Escape is pending.
+pub fn stop_message_if_requested() -> Option<&'static str> {
+    requested().then_some(STOP_MESSAGE)
 }
 
 /// Consume a pending, recent Escape that belongs to the active session.
@@ -162,9 +185,13 @@ pub fn simulate_interrupt(session: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn interrupts_are_scoped_to_a_session_and_expire() {
+        let _lock = TEST_LOCK.lock().unwrap();
         set_active_session(Some("ses_a"));
         simulate_interrupt(Some("ses_a"));
         assert!(requested());
@@ -185,6 +212,26 @@ mod tests {
         assert!(!requested());
         assert!(!take_interrupt(), "stale interrupts are discarded");
         WINDOW_OVERRIDE.store(u64::MAX, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn nested_request_guards_keep_escape_armed_until_outer_exit() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        set_active_session(None);
+        assert_eq!(IN_FLIGHT.load(Ordering::SeqCst), 0);
+
+        let outer = RequestGuard::begin();
+        let inner = RequestGuard::begin();
+        simulate_interrupt(None);
+        assert_eq!(stop_message_if_requested(), Some(STOP_MESSAGE));
+
+        drop(inner);
+        assert_eq!(IN_FLIGHT.load(Ordering::SeqCst), 1);
+        assert_eq!(stop_message_if_requested(), Some(STOP_MESSAGE));
+
+        drop(outer);
+        assert_eq!(IN_FLIGHT.load(Ordering::SeqCst), 0);
+        assert!(take_interrupt(), "the dispatch boundary consumes Escape");
     }
 }
 

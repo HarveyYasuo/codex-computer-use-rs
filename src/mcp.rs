@@ -309,6 +309,28 @@ fn dispatch_tool(
             let found = call_helper(app, "find_elements", &helper)?;
             Ok(vec![text(find_text(&found))])
         }
+        "wait_for" => {
+            let window_id = window_id_arg(args)?;
+            let condition = string_arg(args, "condition")?;
+            let timeout_ms = args
+                .get("timeout_ms")
+                .and_then(Value::as_i64)
+                .unwrap_or(5_000)
+                .clamp(1, 12_000);
+            let mut helper = json!({
+                "window": { "id": window_id },
+                "condition": condition,
+                "timeout_ms": timeout_ms,
+            });
+            if let Some(value) = args.get("text") {
+                helper["text"] = value.clone();
+            }
+            if let Some(value) = args.get("role") {
+                helper["role"] = value.clone();
+            }
+            let result = call_helper(app, "wait_for", &helper)?;
+            Ok(vec![text(result.to_string())])
+        }
         "click" => {
             let window_id = window_id_arg(args)?;
             let button = args
@@ -2144,6 +2166,39 @@ fn tool_specs() -> Vec<Value> {
             }),
         ),
         tool(
+            "wait_for",
+            "Wait locally for a matching UI Automation element to appear, disappear, or change value. \
+             The helper polls UI Automation without screenshots. Escape cancels the wait. The returned \
+             element_index is valid in the current helper snapshot; snapshot_replaced tells whether \
+             the previous cached snapshot was replaced. A truncated tree never counts as disappearance.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "window_id": window_id,
+                    "text": {
+                        "type": "string",
+                        "description": "Optional case-insensitive substring in an element name, value, or description."
+                    },
+                    "role": {
+                        "type": "string",
+                        "description": "Optional UI Automation role, such as 'button' or 'text field'."
+                    },
+                    "condition": {
+                        "type": "string",
+                        "enum": ["appears", "disappears", "value_changes"]
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 12000,
+                        "default": 5000
+                    }
+                },
+                "required": ["window_id", "condition"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
             "activate_window",
             "Raise and focus a window. Use it when a window is minimized and get_window_state \
              cannot capture it.",
@@ -2769,6 +2824,20 @@ mod tests {
             assert_eq!(spec["inputSchema"]["type"], "object");
             assert!(spec["description"].as_str().unwrap_or("").len() > 20);
         }
+    }
+
+    #[test]
+    fn wait_for_schema_has_supported_conditions_and_timeout_limit() {
+        let wait = tool_specs()
+            .into_iter()
+            .find(|spec| spec["name"] == "wait_for")
+            .expect("wait_for tool should be registered");
+        assert_eq!(
+            wait["inputSchema"]["properties"]["condition"]["enum"],
+            json!(["appears", "disappears", "value_changes"])
+        );
+        assert_eq!(wait["inputSchema"]["properties"]["timeout_ms"]["default"], 5000);
+        assert_eq!(wait["inputSchema"]["properties"]["timeout_ms"]["maximum"], 12000);
     }
 
     #[test]
