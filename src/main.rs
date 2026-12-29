@@ -57,8 +57,12 @@ struct DesktopShot {
 }
 
 fn desktop_point(shot: DesktopShot, x: f64, y: f64, screen: RECT) -> Result<(i32, i32), String> {
-    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0
-        || x >= shot.width as f64 || y >= shot.height as f64
+    if !x.is_finite()
+        || !y.is_finite()
+        || x < 0.0
+        || y < 0.0
+        || x >= shot.width as f64
+        || y >= shot.height as f64
     {
         return Err(format!(
             "desktop point ({x}, {y}) is outside the latest screenshot ({}x{})",
@@ -70,7 +74,9 @@ fn desktop_point(shot: DesktopShot, x: f64, y: f64, screen: RECT) -> Result<(i32
         || screen.right - screen.left != shot.source_width
         || screen.bottom - screen.top != shot.source_height
     {
-        return Err("the virtual screen changed since desktop_screenshot; capture it again".to_string());
+        return Err(
+            "the virtual screen changed since desktop_screenshot; capture it again".to_string(),
+        );
     }
     Ok((
         shot.origin_x + round(x * shot.scale),
@@ -356,9 +362,7 @@ pub(crate) fn dispatch(
     finish_dispatch_result(result)
 }
 
-fn finish_dispatch_result(
-    result: Result<Value, DispatchError>,
-) -> Result<Value, DispatchError> {
+fn finish_dispatch_result(result: Result<Value, DispatchError>) -> Result<Value, DispatchError> {
     let returned_stop_message = matches!(
         &result,
         Err(DispatchError::Message(message)) if message == crate::interrupt::STOP_MESSAGE
@@ -529,7 +533,8 @@ fn dispatch_inner(
             let button = input::MouseButton::parse(arg_str(params, "mouse_button").as_deref())?;
             let count = arg_i64(params, "click_count").unwrap_or(1).clamp(1, 3) as u32;
             let shot = app.desktop_shot.ok_or_else(|| {
-                "take desktop_screenshot before desktop_click so coordinates can be checked".to_string()
+                "take desktop_screenshot before desktop_click so coordinates can be checked"
+                    .to_string()
             })?;
             let (screen_x, screen_y) = desktop_point(shot, x, y, sys::virtual_screen_rect())?;
             input::click_at(screen_x, screen_y, button, count)?;
@@ -649,13 +654,21 @@ fn needs_restore(window: &sys::WindowInfo) -> bool {
     sys::is_minimized(window.hwnd) || window.rect.left <= -30000 || window.rect.top <= -30000
 }
 
-type Observation = (isize, Option<Vec<u8>>);
+struct Observation {
+    foreground: isize,
+    signature: Option<Vec<u8>>,
+    process_windows: Vec<isize>,
+}
 
 fn observe(window: &sys::WindowInfo) -> Observation {
     let signature = capture::capture_window(window.hwnd, window.rect, 0)
         .ok()
         .map(|c| c.signature);
-    (sys::foreground_id(), signature)
+    Observation {
+        foreground: sys::foreground_id(),
+        signature,
+        process_windows: sys::visible_process_windows(window.hwnd),
+    }
 }
 
 /// Poll for up to ~600 ms and return as soon as something visibly changes.
@@ -664,8 +677,9 @@ fn wait_change(window: &sys::WindowInfo, before: Observation) -> bool {
     loop {
         std::thread::sleep(Duration::from_millis(60));
         let now = observe(window);
-        let changed = now.0 != before.0
-            || match (&before.1, &now.1) {
+        let changed = now.foreground != before.foreground
+            || sys::process_window_set_changed(&before.process_windows, &now.process_windows)
+            || match (&before.signature, &now.signature) {
                 (Some(a), Some(b)) => capture::change_ratio(a, b) > 0.0,
                 (Some(_), None) => true,
                 _ => false,
@@ -688,8 +702,6 @@ fn click_and_restore_cursor(
     let cursor_restored = if !should_restore_cursor(sys::same_process_popup_at(hwnd, x, y)) {
         false
     } else {
-        // Let the target handle the click before the pointer leaves it.
-        std::thread::sleep(Duration::from_millis(30));
         original.is_some_and(input::restore_cursor)
     };
     click_result?;
@@ -861,6 +873,12 @@ impl App {
                 }
                 _ => None,
             };
+            let visual_hash = {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                capture.signature.hash(&mut hasher);
+                hasher.finish()
+            };
             self.visual.insert(
                 window.id,
                 (capture.width, capture.height, capture.signature.clone()),
@@ -886,6 +904,7 @@ impl App {
                 width: capture.width as i64,
                 height: capture.height as i64,
                 visual_change,
+                visual_hash: Some(visual_hash),
             });
             self.shots.insert(window.id, shot);
         }
@@ -941,7 +960,9 @@ impl App {
             return Err("wait_for requires non-empty text and/or role".to_string());
         }
         let condition = uia::WaitCondition::parse(&req_str(params, "condition")?)?;
-        let timeout_ms = arg_i64(params, "timeout_ms").unwrap_or(5_000).clamp(1, 12_000);
+        let timeout_ms = arg_i64(params, "timeout_ms")
+            .unwrap_or(5_000)
+            .clamp(1, 12_000);
         prepare_window(&window)?;
         if let Some(fresh) = sys::window_by_id_live(window.id) {
             window = fresh;
@@ -1118,9 +1139,16 @@ impl App {
                 .saturating_sub(2_500)
                 .clamp(800, 5_500),
         );
-        let snapshot =
-            self.uia()?
-                .snapshot(window.id, window.hwnd, true, walk_budget, true, true, false, false)?;
+        let snapshot = self.uia()?.snapshot(
+            window.id,
+            window.hwnd,
+            true,
+            walk_budget,
+            true,
+            true,
+            false,
+            false,
+        )?;
 
         let mut matches: Vec<Value> = Vec::new();
         for node in &snapshot.nodes {
@@ -1210,7 +1238,8 @@ impl App {
         sys::activate(window.hwnd)?;
         sys::ensure_point_on(window.hwnd, screen_x, screen_y)?;
         let before = observe(&window);
-        let cursor_restored = click_and_restore_cursor(window.hwnd, screen_x, screen_y, button, count)?;
+        let cursor_restored =
+            click_and_restore_cursor(window.hwnd, screen_x, screen_y, button, count)?;
         self.clear_recent_clicks();
         Ok(json!({
             "method": "mouse",
@@ -1567,10 +1596,13 @@ mod tests {
             let result = finish_dispatch_result(Err(DispatchError::Message(
                 crate::interrupt::STOP_MESSAGE.to_string(),
             )));
-            assert!(matches!(
-                result,
-                Err(DispatchError::Message(message)) if message == crate::interrupt::STOP_MESSAGE
-            ), "{source} must preserve the stop response");
+            assert!(
+                matches!(
+                    result,
+                    Err(DispatchError::Message(message)) if message == crate::interrupt::STOP_MESSAGE
+                ),
+                "{source} must preserve the stop response"
+            );
             assert!(
                 !crate::interrupt::take_interrupt(),
                 "{source} must not leave Escape pending for the next dispatch"
@@ -1595,9 +1627,21 @@ mod tests {
             right: 640,
             bottom: 1440,
         };
-        assert_eq!(desktop_point(shot, 24.0, 31.0, screen).unwrap(), (-1872, 62));
+        assert_eq!(
+            desktop_point(shot, 24.0, 31.0, screen).unwrap(),
+            (-1872, 62)
+        );
         assert!(desktop_point(shot, 1280.0, 10.0, screen).is_err());
-        assert!(desktop_point(shot, 10.0, 10.0, RECT { right: 641, ..screen }).is_err());
+        assert!(desktop_point(
+            shot,
+            10.0,
+            10.0,
+            RECT {
+                right: 641,
+                ..screen
+            }
+        )
+        .is_err());
     }
 
     #[test]

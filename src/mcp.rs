@@ -59,8 +59,8 @@ struct McpState {
     image_tokens_saved: u64,
     last_visual_change: Option<f32>,
     last_image_skipped: bool,
-    /// Hash of the last screenshot actually sent to the model, per window.
-    sent_images: std::collections::HashMap<i64, u64>,
+    /// Image and perceptual hashes of the last screenshot actually sent.
+    sent_images: std::collections::HashMap<i64, (u64, Option<u64>)>,
     autodraw: autodraw::Integration,
 }
 
@@ -189,8 +189,14 @@ fn dispatch_tool(
                 .unwrap_or(true);
             let dedupe = args.get("dedupe").and_then(Value::as_bool).unwrap_or(true);
             let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
-            let incremental = args.get("incremental").and_then(Value::as_bool).unwrap_or(false);
-            let full_snapshot = args.get("full_snapshot").and_then(Value::as_bool).unwrap_or(false);
+            let incremental = args
+                .get("incremental")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let full_snapshot = args
+                .get("full_snapshot")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let include_text = args
                 .get("include_text")
                 .and_then(Value::as_bool)
@@ -236,7 +242,8 @@ fn dispatch_tool(
                 let previous = mcp.trees.insert(window_id, (hash, tree_text.len()));
                 let unchanged = dedupe
                     && !full_snapshot
-                    && (previous.map(|(old, _)| old) == Some(hash) || (incremental && tree_text.ends_with("No elements or text changed.\n")));
+                    && (previous.map(|(old, _)| old) == Some(hash)
+                        || (incremental && tree_text.ends_with("No elements or text changed.\n")));
                 if unchanged {
                     mcp.tree_dedupes += 1;
                     mcp.tree_chars_saved += tree_text.len() as u64;
@@ -272,10 +279,24 @@ fn dispatch_tool(
                     .and_then(|shot| shot.get("url"))
                     .and_then(Value::as_str)
                     .map(hash_text);
+                let visual_hash = state
+                    .get("screenshots")
+                    .and_then(Value::as_array)
+                    .and_then(|shots| shots.first())
+                    .and_then(|shot| shot.get("visualHash"))
+                    .and_then(Value::as_u64);
                 let sent = mcp.sent_images.get(&window_id).copied();
-                mcp.last_image_skipped = should_skip_screenshot(force || !dedupe, sent, image_hash);
-                if let Some(hash) = image_hash {
-                    mcp.sent_images.insert(window_id, hash);
+                mcp.last_image_skipped = should_skip_screenshot(
+                    force || !dedupe,
+                    sent.map(|(image, _)| image),
+                    image_hash,
+                    sent.and_then(|(_, visual)| visual),
+                    visual_hash,
+                );
+                if !mcp.last_image_skipped {
+                    if let Some(hash) = image_hash {
+                        mcp.sent_images.insert(window_id, (hash, visual_hash));
+                    }
                 }
                 eprintln!(
                     "codex-computer-use: window {window_id} visual_change={:.4} screenshot_skipped={}",
@@ -685,8 +706,16 @@ fn dispatch_tool(
     }
 }
 
-fn should_skip_screenshot(force: bool, sent: Option<u64>, current: Option<u64>) -> bool {
-    !force && current.is_some() && sent == current
+fn should_skip_screenshot(
+    force: bool,
+    sent: Option<u64>,
+    current: Option<u64>,
+    sent_visual: Option<u64>,
+    current_visual: Option<u64>,
+) -> bool {
+    !force
+        && current.is_some()
+        && (sent == current || (sent_visual.is_some() && sent_visual == current_visual))
 }
 
 fn hash_text(value: &str) -> u64 {
@@ -704,11 +733,7 @@ struct BatchStep {
     arguments: Value,
 }
 
-fn dispatch_batch(
-    app: &mut App,
-    mcp: &mut McpState,
-    args: &Value,
-) -> Result<Vec<Value>, String> {
+fn dispatch_batch(app: &mut App, mcp: &mut McpState, args: &Value) -> Result<Vec<Value>, String> {
     let _batch_request = crate::interrupt::RequestGuard::begin();
     let validated = validate_batch(args);
     if crate::interrupt::take_interrupt() {
@@ -737,7 +762,9 @@ fn dispatch_batch(
         },
         crate::interrupt::take_interrupt,
     )?;
-    Ok(vec![text(batch_report_value(steps.len(), &report).to_string())])
+    Ok(vec![text(
+        batch_report_value(steps.len(), &report).to_string(),
+    )])
 }
 
 #[derive(Debug)]
@@ -884,7 +911,10 @@ fn validate_batch(args: &Value) -> Result<Vec<BatchStep>, String> {
         let object = raw
             .as_object()
             .ok_or_else(|| format!("batch step {step_number} must be an object"))?;
-        if object.keys().any(|key| key != "action" && key != "arguments") {
+        if object
+            .keys()
+            .any(|key| key != "action" && key != "arguments")
+        {
             return Err(format!(
                 "batch step {step_number} accepts only action and arguments"
             ));
@@ -918,7 +948,14 @@ fn validate_batch_step(action: &str, args: &Value) -> Result<(), String> {
         .as_object()
         .ok_or_else(|| "arguments must be an object".to_string())?;
     let allowed: &[&str] = match action {
-        "click" => &["window_id", "element_index", "x", "y", "mouse_button", "click_count"],
+        "click" => &[
+            "window_id",
+            "element_index",
+            "x",
+            "y",
+            "mouse_button",
+            "click_count",
+        ],
         "type_text" => &["window_id", "text"],
         "press_key" => &["window_id", "key"],
         "scroll" => &["window_id", "x", "y", "scroll_x", "scroll_y"],
@@ -981,11 +1018,20 @@ fn validate_batch_step(action: &str, args: &Value) -> Result<(), String> {
         }
         "wait_for" => {
             let condition = batch_string(args, "condition", true)?;
-            if !matches!(condition.as_str(), "appears" | "disappears" | "value_changes") {
+            if !matches!(
+                condition.as_str(),
+                "appears" | "disappears" | "value_changes"
+            ) {
                 return Err("condition must be appears, disappears, or value_changes".to_string());
             }
-            let has_text = args.get("text").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
-            let has_role = args.get("role").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+            let has_text = args
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            let has_role = args
+                .get("role")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
             if !has_text && !has_role {
                 return Err("wait_for requires non-empty text and/or role".to_string());
             }
@@ -2379,8 +2425,15 @@ fn find_text(found: &Value) -> String {
 
 /// Tell the model what the click did, so it does not retry blindly.
 fn click_outcome(done: &Value) -> String {
-    let method = done.get("method").and_then(Value::as_str).unwrap_or("mouse");
-    if done.get("changed").and_then(Value::as_bool).unwrap_or(false) {
+    let method = done
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("mouse");
+    if done
+        .get("changed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
         format!(" via {method}; the window changed")
     } else {
         format!(" via {method}; the click was sent. Small highlights may go unnoticed: check with get_window_state, do not click again")
@@ -3259,18 +3312,25 @@ mod tests {
             .into_iter()
             .find(|spec| spec["name"] == "get_window_state")
             .expect("get_window_state tool should be registered");
-        assert_eq!(state["inputSchema"]["properties"]["incremental"]["type"], "boolean");
-        assert_eq!(state["inputSchema"]["properties"]["full_snapshot"]["type"], "boolean");
+        assert_eq!(
+            state["inputSchema"]["properties"]["incremental"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            state["inputSchema"]["properties"]["full_snapshot"]["type"],
+            "boolean"
+        );
     }
 
     #[test]
     fn only_an_identical_sent_screenshot_is_skipped() {
         let a = Some(hash_text("data:a"));
         let b = Some(hash_text("data:b"));
-        assert!(should_skip_screenshot(false, a, a));
-        assert!(!should_skip_screenshot(false, a, b));
-        assert!(!should_skip_screenshot(false, None, a));
-        assert!(!should_skip_screenshot(true, a, a));
+        assert!(should_skip_screenshot(false, a, a, Some(1), Some(2)));
+        assert!(!should_skip_screenshot(false, a, b, Some(1), Some(2)));
+        assert!(should_skip_screenshot(false, a, b, Some(1), Some(1)));
+        assert!(!should_skip_screenshot(false, None, a, None, Some(1)));
+        assert!(!should_skip_screenshot(true, a, a, Some(1), Some(1)));
     }
 
     #[test]
@@ -3283,8 +3343,14 @@ mod tests {
             wait["inputSchema"]["properties"]["condition"]["enum"],
             json!(["appears", "disappears", "value_changes"])
         );
-        assert_eq!(wait["inputSchema"]["properties"]["timeout_ms"]["default"], 5000);
-        assert_eq!(wait["inputSchema"]["properties"]["timeout_ms"]["maximum"], 12000);
+        assert_eq!(
+            wait["inputSchema"]["properties"]["timeout_ms"]["default"],
+            5000
+        );
+        assert_eq!(
+            wait["inputSchema"]["properties"]["timeout_ms"]["maximum"],
+            12000
+        );
     }
 
     #[test]
@@ -3298,7 +3364,14 @@ mod tests {
         assert_eq!(steps["maxItems"], 10);
         assert_eq!(
             steps["items"]["properties"]["action"]["enum"],
-            json!(["click", "type_text", "press_key", "scroll", "drag", "wait_for"])
+            json!([
+                "click",
+                "type_text",
+                "press_key",
+                "scroll",
+                "drag",
+                "wait_for"
+            ])
         );
     }
 
@@ -3320,7 +3393,9 @@ mod tests {
         let nested = json!({
             "steps": [{"action": "batch", "arguments": {"steps": []}}]
         });
-        assert!(validate_batch(&nested).unwrap_err().contains("unsupported action"));
+        assert!(validate_batch(&nested)
+            .unwrap_err()
+            .contains("unsupported action"));
 
         let stale = json!({
             "steps": [
@@ -3399,7 +3474,10 @@ mod tests {
         let value = batch_report_value(steps.len(), &report);
         assert_eq!(value["executed"], 1);
         assert_eq!(value["unexecuted"], 1);
-        assert!(value["stop_reason"].as_str().unwrap().contains("matched:false"));
+        assert!(value["stop_reason"]
+            .as_str()
+            .unwrap()
+            .contains("matched:false"));
     }
 
     #[test]
@@ -3425,7 +3503,10 @@ mod tests {
         .unwrap();
         assert_eq!(called, 1);
         assert_eq!(report.completed.len(), 1);
-        assert_eq!(report.stop_reason.as_deref(), Some(crate::interrupt::STOP_MESSAGE));
+        assert_eq!(
+            report.stop_reason.as_deref(),
+            Some(crate::interrupt::STOP_MESSAGE)
+        );
         assert_eq!(batch_report_value(steps.len(), &report)["unexecuted"], 1);
     }
 

@@ -39,11 +39,23 @@ pub struct Response {
 
 impl Response {
     pub fn ok(id: u64, result: Value) -> Self {
-        Self { id, ok: true, result: Some(result), error: None, approval_request: None }
+        Self {
+            id,
+            ok: true,
+            result: Some(result),
+            error: None,
+            approval_request: None,
+        }
     }
 
     pub fn err(id: u64, error: impl Into<String>) -> Self {
-        Self { id, ok: false, result: None, error: Some(error.into()), approval_request: None }
+        Self {
+            id,
+            ok: false,
+            result: None,
+            error: Some(error.into()),
+            approval_request: None,
+        }
     }
 }
 
@@ -73,6 +85,9 @@ pub struct Screenshot {
     /// capture of this window. Ignored by the Codex client.
     #[serde(rename = "visualChange", skip_serializing_if = "Option::is_none")]
     pub visual_change: Option<f32>,
+    /// Stable fingerprint of the fine-grained perceptual signature.
+    #[serde(rename = "visualHash", skip_serializing_if = "Option::is_none")]
+    pub visual_hash: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -142,7 +157,10 @@ fn obj(params: &Value) -> Option<&Map<String, Value>> {
 }
 
 pub fn arg_str(params: &Value, key: &str) -> Option<String> {
-    obj(params).and_then(|o| o.get(key)).and_then(Value::as_str).map(str::to_owned)
+    obj(params)
+        .and_then(|o| o.get(key))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
 pub fn req_str(params: &Value, key: &str) -> Result<String, String> {
@@ -151,9 +169,13 @@ pub fn req_str(params: &Value, key: &str) -> Result<String, String> {
 
 pub fn arg_i64(params: &Value, key: &str) -> Option<i64> {
     obj(params).and_then(|o| o.get(key)).and_then(|v| {
-        v.as_i64().or_else(|| v.as_u64().and_then(|n| i64::try_from(n).ok())).or_else(|| {
-            v.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64)
-        })
+        v.as_i64()
+            .or_else(|| v.as_u64().and_then(|n| i64::try_from(n).ok()))
+            .or_else(|| {
+                v.as_f64()
+                    .filter(|f| f.is_finite())
+                    .map(|f| f.round() as i64)
+            })
     })
 }
 
@@ -162,7 +184,9 @@ pub fn arg_f64(params: &Value, key: &str) -> Option<f64> {
 }
 
 pub fn arg_bool(params: &Value, key: &str) -> Option<bool> {
-    obj(params).and_then(|o| o.get(key)).and_then(Value::as_bool)
+    obj(params)
+        .and_then(|o| o.get(key))
+        .and_then(Value::as_bool)
 }
 
 pub fn req_i64(params: &Value, key: &str) -> Result<i64, String> {

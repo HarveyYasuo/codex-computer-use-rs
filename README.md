@@ -97,9 +97,9 @@ cargo build --release
 target\release\codex-computer-use-rs.exe --parent-pid <codex-pid>
 ```
 
-The helper exits when its parent process exits, and exits with code **130** when
-the user presses the physical Escape key (injected Escape events are ignored),
-which the client maps to:
+The helper exits when its parent process exits. Physical Escape (injected Escape
+events are ignored) cancels an active MCP request; the server stays alive and
+the client receives:
 
 > Computer Use was stopped by the user with the physical Escape key.
 
@@ -252,26 +252,27 @@ Notes:
   removals. `full_snapshot: true` forces a complete tree. UIA indices remain
   stable by RuntimeId and deleted indices are never reused. Internal snapshots
   from `wait_for` and `find_elements` do not advance the sent-tree baseline.
-  On a full YouTube page the
-  accessibility tree shrinks from ~121k characters (~30k tokens) to ~17.5k
-  characters (~4.4k tokens) — an 86% reduction — because offscreen and purely
-  structural nodes are dropped, `AutomationId`/`Raise` lines are removed and the
-  indentation is tighter. Element indices are renumbered consistently, so
-  `click`/`set_value` keep working (verified by clicking the search box through
-  its pruned index).
+  Compact mode omits offscreen and purely structural nodes and shortens the
+  indentation; indices still identify the same RuntimeId across reads.
 - Screenshots are downscaled so the longest side is 1280 px (1920×1080 → 1280×720,
   ~1.2k tokens instead of ~2.8k). Coordinates stay in the returned image's space
   and are mapped back to the screen automatically.
 - Identical consecutive responses for the same window are replaced by a
   one-line note; the ids from the previous snapshot stay valid. Send
-  `dedupe: false` to repeat a response, or `full_snapshot: true` to request the
-  complete tree while using incremental mode.
-- A screenshot is also omitted when a coarse
-  perceptual diff says the frame is static: the helper reduces each capture to a
-  64×36 luminance thumbnail and counts cells that moved by more than 6/255.
-  Below 2 % changed cells (blinking caret, a clock digit) the image is skipped
-  and the response says so, even if the accessibility tree changed.
-  `force: true` bypasses the check.
+  `dedupe: false` to repeat the response and image. `force: true` bypasses image
+  dedupe. It does not force a full accessibility tree; use `full_snapshot: true`
+  for that while incremental mode is enabled.
+- Screenshot dedupe compares the encoded image and a fine 128x72 luminance
+  signature. A matching signature suppresses capture noise from otherwise
+  unchanged frames, while small changes such as checkboxes, highlights and thin
+  lines change the signature and are sent. `force: true` sends the image again.
+- `click` and `click_element` verify that another app does not cover the target,
+  detect visual changes and newly opened windows from the same process, and
+  preserve the repeated-selection loop brake. They restore the pointer after a
+  click unless a same-process menu or popup remains under the click point; in
+  that case they leave the pointer there so hover menus stay open.
+  `desktop_click` checks the point against the latest desktop screenshot and
+  clears the repeated click history on success.
 - Every snapshot stays in the conversation, so the cumulative cost grows with
   each call. Re-read state only after actions that change the screen, and prefer
   `detail: "screenshot"` for visual checks (~1.2k tokens, ~150 ms).
@@ -297,15 +298,13 @@ Notes:
   approval prompt the helper raises for `launch_app` and computer audio.
 - `codemode: false` is recommended so OpenCode passes screenshots to the model
   as native image content blocks rather than through the Code Mode sandbox.
-- The physical Escape key interrupts only while a request is running: the MCP
-  call returns the canonical "stopped by the user" error, but the server stays
-  alive. Pressing Escape while idle just hides the pill and never affects later
-  tasks; interrupts are also scoped to the session that was active and expire
-  after 20 seconds. In the Codex helper mode the process still exits with 130.
+- Physical Escape interrupts the active request, including `wait_for` and the
+  entire `batch`; injected Escape is ignored. In MCP mode the call returns the
+  canonical stop error and the server remains available. Escape while idle only
+  hides the overlay and does not affect a later request. Interrupts are scoped
+  to the active session and expire after 20 seconds.
 - Use `permissions` with `effect: "deny"` and a pattern such as
   `computer_use_desktop_*` to hide whole-screen tools from an agent.
-- The physical Escape key still interrupts (the MCP process exits with 130 and
-  OpenCode reconnects on the next tool call).
 
 ## Architecture
 

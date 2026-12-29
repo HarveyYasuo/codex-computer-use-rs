@@ -3,7 +3,6 @@
 //! `codex-computer-use.exe` (GraphicsCaptureItem → Direct3D11CaptureFramePool →
 //! BGRA surface → JPEG, `data:image/jpeg;base64,…`).
 
-
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -21,8 +20,8 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::IDXGISurface;
@@ -45,8 +44,8 @@ pub struct Capture {
     pub jpeg: Vec<u8>,
 }
 
-pub const SIGNATURE_COLS: usize = 64;
-pub const SIGNATURE_ROWS: usize = 36;
+pub const SIGNATURE_COLS: usize = 128;
+pub const SIGNATURE_ROWS: usize = 72;
 
 /// Box-average luminance thumbnail.
 pub fn signature(rgb: &[u8], width: u32, height: u32) -> Vec<u8> {
@@ -82,7 +81,7 @@ pub fn signature(rgb: &[u8], width: u32, height: u32) -> Vec<u8> {
     out
 }
 
-/// Fraction of thumbnail cells whose luminance moved more than 6/255.
+/// Fraction of thumbnail cells whose luminance moved more than 2/255.
 pub fn change_ratio(previous: &[u8], current: &[u8]) -> f32 {
     if previous.len() != current.len() || previous.is_empty() {
         return 1.0;
@@ -90,7 +89,7 @@ pub fn change_ratio(previous: &[u8], current: &[u8]) -> f32 {
     let changed = previous
         .iter()
         .zip(current)
-        .filter(|(a, b)| a.abs_diff(**b) > 6)
+        .filter(|(a, b)| a.abs_diff(**b) > 2)
         .count();
     changed as f32 / previous.len() as f32
 }
@@ -143,10 +142,13 @@ fn graphics() -> Result<&'static Graphics, String> {
                 )
                 .map_err(|e| format!("D3D11CreateDevice failed: {e}"))?;
             }
-            let device = device.ok_or_else(|| "D3D11CreateDevice did not return a device".to_string())?;
-            let context = context.ok_or_else(|| "D3D11CreateDevice did not return a context".to_string())?;
-            let dxgi_device: windows::Win32::Graphics::Dxgi::IDXGIDevice =
-                device.cast().map_err(|e| format!("cast D3D device to IDXGIDevice: {e}"))?;
+            let device =
+                device.ok_or_else(|| "D3D11CreateDevice did not return a device".to_string())?;
+            let context =
+                context.ok_or_else(|| "D3D11CreateDevice did not return a context".to_string())?;
+            let dxgi_device: windows::Win32::Graphics::Dxgi::IDXGIDevice = device
+                .cast()
+                .map_err(|e| format!("cast D3D device to IDXGIDevice: {e}"))?;
             let inspectable = unsafe {
                 CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)
                     .map_err(|e| format!("CreateDirect3D11DeviceFromDXGIDevice failed: {e}"))?
@@ -154,7 +156,11 @@ fn graphics() -> Result<&'static Graphics, String> {
             let rt_device: IDirect3DDevice = inspectable
                 .cast()
                 .map_err(|e| format!("cast WinRT Direct3D device: {e}"))?;
-            Ok(Graphics { device, context, rt_device })
+            Ok(Graphics {
+                device,
+                context,
+                rt_device,
+            })
         })
         .as_ref()
         .map_err(Clone::clone)
@@ -171,9 +177,14 @@ fn frame_to_jpeg(
     quality: u8,
     max_dimension: u32,
 ) -> Result<Capture, String> {
-    let surface: IDirect3DSurface = frame.Surface().map_err(|e| format!("Direct3D11CaptureFrame.Surface failed: {e}"))?;
-    let dxgi: IDXGISurface = surface.cast().map_err(|e| format!("cast surface to IDXGISurface: {e}"))?;
-    let texture: ID3D11Texture2D = unsafe { dxgi.GetParent() }.map_err(|e| format!("surface has no texture parent: {e}"))?;
+    let surface: IDirect3DSurface = frame
+        .Surface()
+        .map_err(|e| format!("Direct3D11CaptureFrame.Surface failed: {e}"))?;
+    let dxgi: IDXGISurface = surface
+        .cast()
+        .map_err(|e| format!("cast surface to IDXGISurface: {e}"))?;
+    let texture: ID3D11Texture2D =
+        unsafe { dxgi.GetParent() }.map_err(|e| format!("surface has no texture parent: {e}"))?;
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { texture.GetDesc(&mut desc) };
     if desc.Width == 0 || desc.Height == 0 {
@@ -192,13 +203,19 @@ fn frame_to_jpeg(
         MiscFlags: 0,
     };
     let mut staging: Option<ID3D11Texture2D> = None;
-    unsafe { g.device.CreateTexture2D(&staging_desc, None, Some(&mut staging)) }
-        .map_err(|e| format!("create staging texture: {e}"))?;
+    unsafe {
+        g.device
+            .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+    }
+    .map_err(|e| format!("create staging texture: {e}"))?;
     let staging = staging.ok_or_else(|| "D3D11 did not return a staging texture".to_string())?;
     unsafe { g.context.CopyResource(&staging, &texture) };
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-    unsafe { g.context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
-        .map_err(|e| format!("map staging texture: {e}"))?;
+    unsafe {
+        g.context
+            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+    }
+    .map_err(|e| format!("map staging texture: {e}"))?;
 
     let width = desc.Width as usize;
     let height = desc.Height as usize;
@@ -255,7 +272,12 @@ fn encode_scaled(
         Ok((jpeg, new_width, new_height, signature))
     } else {
         let signature = signature(rgb, width, height);
-        Ok((encode_jpeg(rgb, width, height, quality)?, width, height, signature))
+        Ok((
+            encode_jpeg(rgb, width, height, quality)?,
+            width,
+            height,
+            signature,
+        ))
     }
 }
 
@@ -267,8 +289,14 @@ fn encode_jpeg(rgb: &[u8], width: u32, height: u32, quality: u8) -> Result<Vec<u
     Ok(jpeg)
 }
 
-fn capture_item(item: &GraphicsCaptureItem, g: &Graphics, max_dimension: u32) -> Result<Capture, String> {
-    let size = item.Size().map_err(|e| format!("GraphicsCaptureItem.Size failed: {e}"))?;
+fn capture_item(
+    item: &GraphicsCaptureItem,
+    g: &Graphics,
+    max_dimension: u32,
+) -> Result<Capture, String> {
+    let size = item
+        .Size()
+        .map_err(|e| format!("GraphicsCaptureItem.Size failed: {e}"))?;
     if size.Width <= 0 || size.Height <= 0 {
         return Err("capture item has invalid size".to_string());
     }
@@ -286,7 +314,9 @@ fn capture_item(item: &GraphicsCaptureItem, g: &Graphics, max_dimension: u32) ->
     // Windows 11 only; older builds reject the call and keep the border.
     let _ = session.SetIsBorderRequired(false);
 
-    session.StartCapture().map_err(|e| format!("StartCapture failed: {e}"))?;
+    session
+        .StartCapture()
+        .map_err(|e| format!("StartCapture failed: {e}"))?;
     // Free-threaded pools support TryGetNextFrame, which avoids depending on
     // delegate marshalling for the FrameArrived event.
     let mut frame: Option<Direct3D11CaptureFrame> = None;
@@ -391,7 +421,17 @@ pub fn capture_rect_gdi(rect: RECT, max_dimension: u32) -> Result<Capture, Strin
             return Err("CreateCompatibleBitmap failed".to_string());
         }
         let old = SelectObject(mem, bitmap.into());
-        let blt = BitBlt(mem, 0, 0, width, height, Some(screen), rect.left, rect.top, SRCCOPY);
+        let blt = BitBlt(
+            mem,
+            0,
+            0,
+            width,
+            height,
+            Some(screen),
+            rect.left,
+            rect.top,
+            SRCCOPY,
+        );
         let mut pixels = vec![0u8; (width * height * 4) as usize];
         let mut info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -442,7 +482,6 @@ pub fn capture_rect_gdi(rect: RECT, max_dimension: u32) -> Result<Capture, Strin
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,9 +494,10 @@ mod tests {
         let same = signature(&rgb, w as u32, h as u32);
         assert_eq!(change_ratio(&before, &same), 0.0);
 
-        // Brighten the top-left quadrant: exactly a quarter of the cells.
-        for y in 0..h / 2 {
-            for x in 0..w / 2 {
+        // Change a small control-sized patch; it should occupy only a few
+        // cells in the finer thumbnail and still be detected.
+        for y in 10..14 {
+            for x in 10..14 {
                 let offset = (y * w + x) * 3;
                 rgb[offset] = 255;
                 rgb[offset + 1] = 255;
@@ -466,7 +506,7 @@ mod tests {
         }
         let after = signature(&rgb, w as u32, h as u32);
         let ratio = change_ratio(&before, &after);
-        assert!(ratio > 0.20 && ratio < 0.30, "ratio was {ratio}");
+        assert!(ratio > 0.0 && ratio < 0.01, "ratio was {ratio}");
         assert_eq!(change_ratio(&before, &after[..10]), 1.0);
     }
 }

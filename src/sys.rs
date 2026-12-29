@@ -380,6 +380,25 @@ pub fn same_process_popup_at(hwnd: HWND, x: i32, y: i32) -> bool {
     same_process_popup(hwnd.0 as isize, root.0 as isize, target_pid, hit_pid)
 }
 
+/// List the visible top-level windows owned by `hwnd`'s process. UI frameworks
+/// often host menus and popups in separate top-level windows.
+pub fn visible_process_windows(hwnd: HWND) -> Vec<isize> {
+    let process_id = window_pid(hwnd);
+    if process_id == 0 {
+        return Vec::new();
+    }
+    raw_top_level_windows()
+        .into_iter()
+        .filter(|candidate| unsafe { IsWindowVisible(*candidate).as_bool() })
+        .filter(|candidate| window_pid(*candidate) == process_id)
+        .map(|candidate| candidate.0 as isize)
+        .collect()
+}
+
+pub(crate) fn process_window_set_changed(before: &[isize], after: &[isize]) -> bool {
+    after.iter().any(|window| !before.contains(window))
+}
+
 fn same_process_popup(hwnd: isize, root: isize, target_pid: u32, hit_pid: u32) -> bool {
     root != hwnd && target_pid != 0 && target_pid == hit_pid
 }
@@ -409,6 +428,12 @@ mod point_guard_tests {
         assert!(same_process_popup(10, 20, 100, 100));
         assert!(!same_process_popup(10, 10, 100, 100));
         assert!(!same_process_popup(10, 20, 100, 200));
+    }
+
+    #[test]
+    fn detects_new_same_process_popup_windows() {
+        assert!(process_window_set_changed(&[10], &[10, 11]));
+        assert!(!process_window_set_changed(&[10, 11], &[10, 11]));
     }
 }
 
