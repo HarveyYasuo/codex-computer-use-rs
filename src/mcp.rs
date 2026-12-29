@@ -235,7 +235,7 @@ fn dispatch_tool(
                 let previous = mcp.trees.insert(window_id, (hash, tree_text.len()));
                 let unchanged = dedupe
                     && !full_snapshot
-                    && previous.map(|(old, _)| old) == Some(hash);
+                    && (previous.map(|(old, _)| old) == Some(hash) || (incremental && tree_text.ends_with("No elements or text changed.\n")));
                 tree_unchanged = unchanged;
                 if unchanged {
                     mcp.tree_dedupes += 1;

@@ -1368,10 +1368,7 @@ fn render_model_snapshot(
     }
 
     if let Some(reason) = full_reason {
-        let mut text = format!(
-            "Full accessibility tree (snapshot {}; reason: {reason})\n",
-            current.generation
-        );
+        let mut text = if incremental { format!("Full accessibility tree (snapshot {}; reason: {reason})\n", current.generation) } else { String::new() };
         text.push_str(&render_full_tree(
             &current.title,
             nodes,
