@@ -710,12 +710,12 @@ fn should_skip_screenshot(
     force: bool,
     sent: Option<u64>,
     current: Option<u64>,
-    sent_visual: Option<u64>,
-    current_visual: Option<u64>,
+    _sent_visual: Option<u64>,
+    _current_visual: Option<u64>,
 ) -> bool {
     !force
         && current.is_some()
-        && (sent == current || (sent_visual.is_some() && sent_visual == current_visual))
+        && sent == current
 }
 
 fn hash_text(value: &str) -> u64 {
@@ -3328,7 +3328,7 @@ mod tests {
         let b = Some(hash_text("data:b"));
         assert!(should_skip_screenshot(false, a, a, Some(1), Some(2)));
         assert!(!should_skip_screenshot(false, a, b, Some(1), Some(2)));
-        assert!(should_skip_screenshot(false, a, b, Some(1), Some(1)));
+        assert!(!should_skip_screenshot(false, a, b, Some(1), Some(1)));
         assert!(!should_skip_screenshot(false, None, a, None, Some(1)));
         assert!(!should_skip_screenshot(true, a, a, Some(1), Some(1)));
     }
