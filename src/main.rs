@@ -864,7 +864,7 @@ impl App {
                 capture_started.elapsed().as_millis()
             );
             let (origin_x, origin_y) =
-                shot_origin(window.rect, capture.source_width, capture.source_height);
+                shot_origin(sys::visible_bounds(window.hwnd, window.rect, capture.source_width, capture.source_height), capture.source_width, capture.source_height);
             self.last_capture_ms = capture_started.elapsed().as_millis() as u64;
             let visual_change = match self.visual.get(&window.id) {
                 Some((width, height, previous))

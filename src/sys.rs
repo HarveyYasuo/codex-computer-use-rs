@@ -673,3 +673,13 @@ pub fn shell_apps() -> &'static Vec<ShellApp> {
         out
     })
 }
+
+/// Window capture omits the invisible resize borders of GetWindowRect.
+pub fn visible_bounds(hwnd: HWND, rect: RECT, width: i32, height: i32) -> RECT {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    let mut b = RECT::default();
+    let found = unsafe {
+        DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut b as *mut RECT).cast(), std::mem::size_of::<RECT>() as u32)
+    };
+    if found.is_ok() && b.right - b.left == width && b.bottom - b.top == height { b } else { rect }
+}

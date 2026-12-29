@@ -24,12 +24,11 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
-use windows::Win32::Graphics::Dxgi::IDXGISurface;
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
     ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, SRCCOPY,
 };
-use windows::Win32::System::WinRT::Direct3D11::CreateDirect3D11DeviceFromDXGIDevice;
+use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 
 pub struct Capture {
@@ -180,11 +179,11 @@ fn frame_to_jpeg(
     let surface: IDirect3DSurface = frame
         .Surface()
         .map_err(|e| format!("Direct3D11CaptureFrame.Surface failed: {e}"))?;
-    let dxgi: IDXGISurface = surface
+    let access: IDirect3DDxgiInterfaceAccess = surface
         .cast()
-        .map_err(|e| format!("cast surface to IDXGISurface: {e}"))?;
+        .map_err(|e| format!("cast surface to DXGI access: {e}"))?;
     let texture: ID3D11Texture2D =
-        unsafe { dxgi.GetParent() }.map_err(|e| format!("surface has no texture parent: {e}"))?;
+        unsafe { access.GetInterface() }.map_err(|e| format!("surface has no texture parent: {e}"))?;
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { texture.GetDesc(&mut desc) };
     if desc.Width == 0 || desc.Height == 0 {
@@ -310,7 +309,7 @@ fn capture_item(
     let session: GraphicsCaptureSession = pool
         .CreateCaptureSession(item)
         .map_err(|e| format!("CreateCaptureSession failed: {e}"))?;
-    let _ = session.SetIsCursorCaptureEnabled(true);
+    let _ = session.SetIsCursorCaptureEnabled(false);
     // Windows 11 only; older builds reject the call and keep the border.
     let _ = session.SetIsBorderRequired(false);
 
@@ -327,10 +326,7 @@ fn capture_item(
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let _ = session.Close();
-    let _ = pool.Close();
-    let frame = frame.ok_or_else(|| "no capture frame was produced".to_string())?;
-    frame_to_jpeg(&frame, g, 80, max_dimension)
+    let result = frame.ok_or_else(|| "no capture frame was produced".to_string()).and_then(|frame| frame_to_jpeg(&frame, g, 80, max_dimension)); let _ = session.Close(); let _ = pool.Close(); result
 }
 
 /// Capture a window through WGC, falling back to GDI when WGC is unavailable
@@ -345,9 +341,24 @@ pub fn capture_window(hwnd: HWND, rect: RECT, max_dimension: u32) -> Result<Capt
     })();
     match result {
         Ok(capture) => Ok(capture),
-        Err(wgc_error) => capture_rect_gdi(rect, max_dimension).map_err(|gdi_error| {
-            format!("WGC capture failed: {wgc_error}; GDI capture failed: {gdi_error}")
-        }),
+        Err(wgc_error) => {
+            eprintln!("codex-computer-use: WGC window capture failed: {wgc_error}");
+            // GDI copies screen pixels, so a covered window would show another app.
+            for fx in 1..4 {
+                for fy in 1..4 {
+                    let x = rect.left + (rect.right - rect.left) * fx / 4;
+                    let y = rect.top + (rect.bottom - rect.top) * fy / 4;
+                    if crate::sys::ensure_point_on(hwnd, x, y).is_err() {
+                        return Err(format!(
+                            "cannot capture this window while it is covered ({wgc_error}); call activate_window first, or use detail=\"tree\""
+                        ));
+                    }
+                }
+            }
+            capture_rect_gdi(rect, max_dimension).map_err(|gdi_error| {
+                format!("WGC capture failed: {wgc_error}; GDI capture failed: {gdi_error}")
+            })
+        }
     }
 }
 
