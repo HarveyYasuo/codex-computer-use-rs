@@ -2167,10 +2167,12 @@ fn tool_specs() -> Vec<Value> {
         ),
         tool(
             "wait_for",
-            "Wait locally for a matching UI Automation element to appear, disappear, or change value. \
+            "Wait locally for a matching UI Automation element to appear, disappear, or change value or name. \
              The helper polls UI Automation without screenshots. Escape cancels the wait. The returned \
              element_index is valid in the current helper snapshot; snapshot_replaced tells whether \
-             the previous cached snapshot was replaced. A truncated tree never counts as disappearance.",
+             the previous cached snapshot was replaced. The response includes truncated for the final \
+             UIA walk. A truncated tree never counts as disappearance. Elements without automation_id \
+             are tracked by their UI Automation RuntimeId when checking value_changes.",
             json!({
                 "type": "object",
                 "properties": {

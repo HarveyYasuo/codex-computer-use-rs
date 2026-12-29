@@ -884,6 +884,7 @@ impl App {
             "element": element,
             "element_index": element_index,
             "snapshot_replaced": waited.snapshot_replaced,
+            "truncated": waited.truncated,
         }))
     }
 

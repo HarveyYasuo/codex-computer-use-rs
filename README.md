@@ -216,9 +216,11 @@ Notes:
   `elapsed_ms`, the matched element and its current `element_index`, and whether
   `snapshot_replaced` is true. A returned index is valid for an immediate
   `click_element`; repeated polls replace the window's cached UIA snapshot, and
-  the result reports that replacement. `value_changes` compares with the
-  selected element's value from the first poll. A truncated/incomplete tree
-  cannot satisfy `disappears`.
+  the result reports that replacement. The response also includes `truncated`
+  for the final UIA walk. `value_changes` compares the selected element's value
+  or name against its first poll, using `automation_id` or UI Automation's
+  `RuntimeId` to keep tracking the same element when its name changes. A
+  truncated/incomplete tree cannot satisfy `disappears`.
 
 - `get_window_state` accepts `detail` (`both` | `screenshot` | `tree`, default `both`),
   `compact` (default `true`), `visible_only` (default `true`), `dedupe` (default

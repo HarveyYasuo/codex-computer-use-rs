@@ -6,12 +6,16 @@
 //! `click_element` / `set_value` / `perform_secondary_action`.
 
 use std::collections::HashMap;
+use std::ffi::c_void;
+use std::ptr;
+use std::time::Duration;
 
 use windows::core::{GUID, Interface};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Com::{
     CoCreateInstance, CLSCTX_INPROC_SERVER,
 };
+use windows::Win32::System::Ole::{SafeArrayAccessData, SafeArrayDestroy, SafeArrayUnaccessData};
 use windows::Win32::UI::Accessibility::{
     IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
     IUIAutomationLegacyIAccessiblePattern, IUIAutomationRangeValuePattern,
@@ -56,6 +60,7 @@ pub struct Node {
     pub role: String,
     pub name: String,
     pub automation_id: String,
+    pub runtime_id: Vec<i32>,
     pub value: String,
     pub description: String,
     pub states: Vec<String>,
@@ -97,6 +102,7 @@ pub struct WaitResult {
     pub elapsed_ms: u64,
     pub element: Option<Node>,
     pub snapshot_replaced: bool,
+    pub truncated: bool,
 }
 
 fn find_wait_match<'a>(nodes: &'a [Node], text: Option<&str>, role: Option<&str>) -> Option<&'a Node> {
@@ -116,14 +122,21 @@ fn find_same_wait_element<'a>(nodes: &'a [Node], old: &Node) -> Option<&'a Node>
     nodes.iter().find(|node| {
         if !old.automation_id.is_empty() {
             node.role == old.role && node.automation_id == old.automation_id
+        } else if !old.runtime_id.is_empty() {
+            node.role == old.role && node.runtime_id == old.runtime_id
         } else {
-            node.role == old.role && node.name == old.name && node.depth == old.depth
+            false
         }
     })
 }
 
 fn find_changed_wait_element<'a>(nodes: &'a [Node], old: &Node) -> Option<&'a Node> {
-    find_same_wait_element(nodes, old).filter(|node| node.value != old.value)
+    find_same_wait_element(nodes, old)
+        .filter(|node| node.value != old.value || node.name != old.name)
+}
+
+fn wait_walk_budget(remaining: Duration) -> Duration {
+    remaining.clamp(Duration::from_millis(500), Duration::from_millis(2_000))
 }
 
 fn wait_condition_satisfied(
@@ -404,8 +417,7 @@ impl Uia {
         loop {
             check_wait_interrupt()?;
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            let walk_budget = remaining.min(std::time::Duration::from_millis(75))
-                .max(std::time::Duration::from_millis(1));
+            let walk_budget = wait_walk_budget(remaining);
             let snapshot = match self.snapshot(window_id, hwnd, false, walk_budget, true, true) {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
@@ -416,6 +428,7 @@ impl Uia {
             snapshot_replaced |= !first;
             first = false;
             check_wait_interrupt()?;
+            let truncated = snapshot.truncated;
 
             let found = find_wait_match(&snapshot.nodes, text, role);
             if condition == WaitCondition::ValueChanges && baseline.is_none() {
@@ -426,7 +439,7 @@ impl Uia {
             });
             let satisfied = wait_condition_satisfied(
                 condition,
-                !snapshot.truncated,
+                !truncated,
                 found.is_some(),
                 changed.is_some(),
             );
@@ -441,6 +454,7 @@ impl Uia {
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     element,
                     snapshot_replaced,
+                    truncated,
                 });
             }
             if std::time::Instant::now() >= deadline {
@@ -449,6 +463,7 @@ impl Uia {
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     element: None,
                     snapshot_replaced,
+                    truncated,
                 });
             }
             let pause = deadline
@@ -574,6 +589,11 @@ impl Uia {
         let role = role_for(control_type).to_string();
         let name = bstr(unsafe { element.CachedName() });
         let automation_id = bstr(unsafe { element.CachedAutomationId() });
+        let runtime_id = if automation_id.is_empty() {
+            runtime_id(element)
+        } else {
+            Vec::new()
+        };
         let mut description = bstr(unsafe { element.CachedHelpText() });
         if description.is_empty() {
             description = bstr(unsafe { element.CachedItemStatus() });
@@ -696,6 +716,7 @@ impl Uia {
             role,
             name,
             automation_id,
+            runtime_id,
             value,
             description,
             states,
@@ -900,6 +921,38 @@ impl Uia {
     }
 }
 
+fn runtime_id(element: &IUIAutomationElement) -> Vec<i32> {
+    let Ok(array) = (unsafe { element.GetRuntimeId() }) else {
+        return Vec::new();
+    };
+    if array.is_null() {
+        return Vec::new();
+    }
+
+    let header = unsafe { &*array };
+    let length = header.rgsabound[0].cElements as usize;
+    if header.cDims != 1 || header.cbElements != std::mem::size_of::<i32>() as u32 || length > 128 {
+        unsafe { let _ = SafeArrayDestroy(array); }
+        return Vec::new();
+    }
+
+    let mut data: *mut c_void = ptr::null_mut();
+    if unsafe { SafeArrayAccessData(array, &mut data) }.is_err() {
+        unsafe { let _ = SafeArrayDestroy(array); }
+        return Vec::new();
+    }
+    let values = if data.is_null() || length == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(data.cast::<i32>(), length) }.to_vec()
+    };
+    unsafe {
+        let _ = SafeArrayUnaccessData(array);
+        let _ = SafeArrayDestroy(array);
+    }
+    values
+}
+
 fn text_from_ranges(array: &IUIAutomationTextRangeArray) -> Option<String> {
     let length = unsafe { array.Length() }.ok()?;
     if length <= 0 {
@@ -1086,6 +1139,35 @@ mod wait_tests {
         assert!(find_changed_wait_element(&[same], &old).is_none());
         assert_eq!(find_changed_wait_element(&[changed], &old).unwrap().value, "46");
         assert!(wait_condition_satisfied(WaitCondition::ValueChanges, true, true, true));
+    }
+
+    #[test]
+    fn value_changes_detects_name_changes_and_matches_without_name_identity() {
+        let mut old = node("text", "Se muestra 12", "");
+        old.automation_id.clear();
+        old.runtime_id = vec![7, 3, 99];
+        let mut renamed = old.clone();
+        renamed.name = "Se muestra 46".to_string();
+
+        assert_eq!(find_same_wait_element(&[renamed.clone()], &old).unwrap().runtime_id, old.runtime_id);
+        assert_eq!(find_changed_wait_element(&[renamed], &old).unwrap().name, "Se muestra 46");
+    }
+
+    #[test]
+    fn no_automation_or_runtime_id_never_falls_back_to_mutable_name() {
+        let mut old = node("text", "Se muestra 12", "");
+        old.automation_id.clear();
+        old.runtime_id.clear();
+        let mut renamed = old.clone();
+        renamed.name = "Se muestra 46".to_string();
+        assert!(find_same_wait_element(&[renamed], &old).is_none());
+    }
+
+    #[test]
+    fn wait_walk_budget_uses_remaining_time_with_500ms_and_2s_bounds() {
+        assert_eq!(wait_walk_budget(Duration::from_millis(120)), Duration::from_millis(500));
+        assert_eq!(wait_walk_budget(Duration::from_millis(900)), Duration::from_millis(900));
+        assert_eq!(wait_walk_budget(Duration::from_secs(8)), Duration::from_secs(2));
     }
 
     #[test]
