@@ -1344,7 +1344,6 @@ fn render_model_snapshot(
         if previous.compact != current.compact
             || previous.visible_only != current.visible_only
             || previous.include_text != current.include_text
-            || previous.title != current.title
         {
             full_reason = Some("snapshot options changed");
         }
@@ -1376,7 +1375,7 @@ fn render_model_snapshot(
     }
 
     if let Some(reason) = full_reason {
-        let mut text = if incremental { format!("Full accessibility tree (snapshot {}; reason: {reason})\n", current.generation) } else { String::new() };
+        let mut text = if incremental { format!("Full accessibility tree (reason: {reason})\n") } else { String::new() };
         text.push_str(&render_full_tree(
             &current.title,
             nodes,
@@ -1391,7 +1390,7 @@ fn render_model_snapshot(
 
     let previous = previous.expect("incremental snapshot requires a previous snapshot");
     let mut text = format!(
-        "Incremental accessibility tree (snapshot {}; base {}) for window \"{}\"\n",
+        "Incremental accessibility tree (snapshot {}; base {}) for window \"{}\". If you no longer have the base tree, read again with full_snapshot=true.\n",
         current.generation, previous.generation, escape(&current.title)
     );
     if added.is_empty() && changed.is_empty() && removed.is_empty()

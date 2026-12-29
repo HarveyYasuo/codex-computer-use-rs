@@ -192,7 +192,7 @@ fn dispatch_tool(
             let incremental = args
                 .get("incremental")
                 .and_then(Value::as_bool)
-                .unwrap_or(false);
+                .unwrap_or(true);
             let full_snapshot = args
                 .get("full_snapshot")
                 .and_then(Value::as_bool)
@@ -2525,7 +2525,7 @@ fn tool_specs() -> Vec<Value> {
              (0,0 = top-left). Send the cheapest detail that answers your question: \
              'screenshot' to look, 'tree' to find an element, 'both' for a full inspection. \
              By default the tree hides offscreen and purely structural nodes, is compact, and \
-             repeats are replaced by a note when nothing changed. After the first read of a window, use incremental=true to receive \
+             repeats are replaced by a note when nothing changed. By default (incremental=true) later reads return only \
              added, changed and removed elements relative to the last tree sent to the model. \
              The first read, truncated trees, large changes and projection changes return the full \
              tree. Set full_snapshot=true to request a full tree. element_index values stay stable \
@@ -2566,7 +2566,7 @@ fn tool_specs() -> Vec<Value> {
                     },
                     "incremental": {
                         "type": "boolean",
-                        "description": "Return only added, changed and removed elements since the last get_window_state tree sent to the model. First, truncated, high-change and projection-change snapshots return the full tree. Defaults to false."
+                        "description": "Return only added, changed and removed elements since the last get_window_state tree sent to the model. First, truncated, high-change and projection-change snapshots return the full tree. Defaults to true; use full_snapshot=true if you no longer have the earlier tree."
                     },
                     "full_snapshot": {
                         "type": "boolean",
