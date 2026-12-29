@@ -348,20 +348,46 @@ pub fn primary_monitor() -> isize {
 /// of the same process are accepted.
 pub fn ensure_point_on(hwnd: HWND, x: i32, y: i32) -> Result<(), String> {
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowThreadProcessId, WindowFromPoint,
+        GetAncestor, GetWindowThreadProcessId, WindowFromPoint, GA_ROOT,
     };
     let hit = unsafe { WindowFromPoint(POINT { x, y }) };
     let (mut target, mut actual) = (0u32, 0u32);
-    unsafe {
+    let root = unsafe {
         GetWindowThreadProcessId(hwnd, Some(&mut target));
         GetWindowThreadProcessId(hit, Some(&mut actual));
-    }
-    if target != actual {
+        GetAncestor(hit, GA_ROOT)
+    };
+    if !point_is_on_target(hwnd.0 as isize, root.0 as isize, target, actual) {
         return Err(format!(
             "({x}, {y}) is covered by another application; nothing was clicked"
         ));
     }
     Ok(())
+}
+
+fn point_is_on_target(hwnd: isize, root: isize, target_pid: u32, hit_pid: u32) -> bool {
+    root == hwnd || (target_pid != 0 && target_pid == hit_pid)
+}
+
+#[cfg(test)]
+mod point_guard_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_child_window_with_target_root_even_when_process_differs() {
+        let target = 10;
+        assert!(point_is_on_target(target, target, 100, 200));
+    }
+
+    #[test]
+    fn accepts_popup_from_same_process() {
+        assert!(point_is_on_target(10, 20, 100, 100));
+    }
+
+    #[test]
+    fn blocks_another_process_covering_the_target() {
+        assert!(!point_is_on_target(10, 20, 100, 200));
+    }
 }
 
 /// Handle of the foreground window, used to detect dialogs opened by a click.
