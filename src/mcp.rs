@@ -23,7 +23,7 @@ accessibility tree; coordinates are relative to that screenshot (0,0 is its top-
 Elements carry a bracketed index such as [42]; pass 42 as element_index. Prefer it over pixel \
 coordinates when the element appears in the tree.
 3. If you know what you are looking for, call computer_use_find_elements with a couple of words; \
-it returns only the matching elements with their indices and screen centres. Otherwise ask for \
+it returns only the matching elements with their indices and screenshot-coordinate centres. Otherwise ask for \
 detail='screenshot' to look at the screen, detail='tree' to explore, or detail='both'. The tree \
 omits offscreen and purely structural nodes by default and is deduplicated per window; a \
 screenshot is omitted too when neither the tree nor the pixels changed (send force=true to get a \
@@ -2580,7 +2580,7 @@ fn tool_specs() -> Vec<Value> {
         tool(
             "find_elements",
             "Search the accessibility tree and return only the matching elements, each with its \
-             element_index and screen centre. Use this instead of reading the whole tree when you \
+             element_index and centre in screenshot coordinates. Use this instead of reading the whole tree when you \
              know what you are looking for (for example 'save', 'address bar' or 'search'). \
              Matching is case- and accent-insensitive; every word must appear in the element's \
              role, name, value, description or automation id.",

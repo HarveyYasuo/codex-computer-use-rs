@@ -1151,6 +1151,17 @@ impl App {
             false,
         )?;
 
+        // Report centres in screenshot pixels, the space that click x/y expects.
+        let (origin_x, origin_y, scale) = match self.shots.get(&window.id) {
+            Some(shot) => (
+                shot.origin_x + window.rect.left - shot.frame_left,
+                shot.origin_y + window.rect.top - shot.frame_top,
+                shot.scale,
+            ),
+            None => (window.rect.left, window.rect.top, 1.0),
+        };
+        let to_shot = |pixels: i32| (pixels as f64 / scale).round() as i64;
+
         let mut matches: Vec<Value> = Vec::new();
         for node in &snapshot.nodes {
             if node.index == usize::MAX || node.offscreen {
@@ -1175,10 +1186,10 @@ impl App {
                 "value": node.value,
                 "states": node.states,
                 "actions": node.actions,
-                "center_x": node.rect.left + width / 2,
-                "center_y": node.rect.top + height / 2,
-                "width": width,
-                "height": height,
+                "center_x": to_shot(node.rect.left + width / 2 - origin_x),
+                "center_y": to_shot(node.rect.top + height / 2 - origin_y),
+                "width": to_shot(width),
+                "height": to_shot(height),
             }));
             if matches.len() >= limit {
                 break;
