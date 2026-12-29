@@ -59,6 +59,8 @@ struct McpState {
     image_tokens_saved: u64,
     last_visual_change: Option<f32>,
     last_image_skipped: bool,
+    /// Hash of the last screenshot actually sent to the model, per window.
+    sent_images: std::collections::HashMap<i64, u64>,
     autodraw: autodraw::Integration,
 }
 
@@ -260,10 +262,21 @@ fn dispatch_tool(
                     .and_then(|shot| shot.get("visualChange"))
                     .and_then(Value::as_f64)
                     .unwrap_or(1.0);
-                // Pixel stability is independent of UIA changes: a focused
-                // element can change while Paint's screenshot remains static.
+                // Omit only an image identical to the last one the model got. A
+                // change ratio would hide checkboxes, typed text and thin lines.
                 mcp.last_visual_change = Some(visual_change as f32);
-                mcp.last_image_skipped = should_skip_screenshot(force, visual_change);
+                let image_hash = state
+                    .get("screenshots")
+                    .and_then(Value::as_array)
+                    .and_then(|shots| shots.first())
+                    .and_then(|shot| shot.get("url"))
+                    .and_then(Value::as_str)
+                    .map(hash_text);
+                let sent = mcp.sent_images.get(&window_id).copied();
+                mcp.last_image_skipped = should_skip_screenshot(force || !dedupe, sent, image_hash);
+                if let Some(hash) = image_hash {
+                    mcp.sent_images.insert(window_id, hash);
+                }
                 eprintln!(
                     "codex-computer-use: window {window_id} visual_change={:.4} screenshot_skipped={}",
                     visual_change,
@@ -280,10 +293,9 @@ fn dispatch_tool(
                         let height = shot.get("height").and_then(Value::as_i64).unwrap_or(0);
                         mcp.image_tokens_saved += ((width * height) / 750).max(0) as u64;
                     }
-                    blocks.push(text(format!(
-                        "Screenshot unchanged since the previous snapshot ({:.1}% of tiles changed, below the 2% threshold); image omitted. Send force=true to capture it again.",
-                        visual_change * 100.0
-                    )));
+                    blocks.push(text(
+                        "Screenshot identical to the last one sent for this window; image omitted. Send force=true to get it again.".to_string(),
+                    ));
                 } else if let Some(url) = state
                     .get("screenshots")
                     .and_then(Value::as_array)
@@ -673,8 +685,15 @@ fn dispatch_tool(
     }
 }
 
-fn should_skip_screenshot(force: bool, visual_change: f64) -> bool {
-    !force && visual_change <= 0.02
+fn should_skip_screenshot(force: bool, sent: Option<u64>, current: Option<u64>) -> bool {
+    !force && current.is_some() && sent == current
+}
+
+fn hash_text(value: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
 }
 
 const BATCH_LIMIT: Duration = Duration::from_secs(25);
@@ -3245,11 +3264,13 @@ mod tests {
     }
 
     #[test]
-    fn static_screenshot_is_skipped_even_when_the_accessibility_tree_changes() {
-        assert!(should_skip_screenshot(false, 0.0));
-        assert!(should_skip_screenshot(false, 0.019));
-        assert!(!should_skip_screenshot(false, 0.021));
-        assert!(!should_skip_screenshot(true, 0.0));
+    fn only_an_identical_sent_screenshot_is_skipped() {
+        let a = Some(hash_text("data:a"));
+        let b = Some(hash_text("data:b"));
+        assert!(should_skip_screenshot(false, a, a));
+        assert!(!should_skip_screenshot(false, a, b));
+        assert!(!should_skip_screenshot(false, None, a));
+        assert!(!should_skip_screenshot(true, a, a));
     }
 
     #[test]

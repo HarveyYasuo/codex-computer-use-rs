@@ -688,6 +688,8 @@ fn click_and_restore_cursor(
     let cursor_restored = if !should_restore_cursor(sys::same_process_popup_at(hwnd, x, y)) {
         false
     } else {
+        // Let the target handle the click before the pointer leaves it.
+        std::thread::sleep(Duration::from_millis(30));
         original.is_some_and(input::restore_cursor)
     };
     click_result?;
