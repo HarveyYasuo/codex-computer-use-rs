@@ -183,11 +183,11 @@ pub fn simulate_interrupt(session: Option<&str>) {
 }
 
 #[cfg(test)]
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn interrupts_are_scoped_to_a_session_and_expire() {

@@ -318,7 +318,24 @@ pub(crate) fn dispatch(
     app.last_capture_ms = 0;
     app.last_tree_ms = 0;
 
-    if crate::interrupt::take_interrupt() {
+    finish_dispatch_result(result)
+}
+
+fn finish_dispatch_result(
+    result: Result<Value, DispatchError>,
+) -> Result<Value, DispatchError> {
+    let returned_stop_message = matches!(
+        &result,
+        Err(DispatchError::Message(message)) if message == crate::interrupt::STOP_MESSAGE
+    );
+    let interrupt_pending = crate::interrupt::take_interrupt();
+    if returned_stop_message || interrupt_pending {
+        // A lower layer may already have consumed Escape before returning the
+        // stop message. Check once more so no pending signal leaks to the next
+        // dispatch request.
+        if returned_stop_message && !interrupt_pending {
+            let _ = crate::interrupt::take_interrupt();
+        }
         return Err(DispatchError::Message(
             crate::interrupt::STOP_MESSAGE.to_string(),
         ));
@@ -1459,5 +1476,26 @@ mod tests {
         app.recent_clicks = vec!["a".into(), "b".into()];
         app.clear_recent_clicks();
         assert!(app.recent_clicks.is_empty());
+    }
+
+    #[test]
+    fn stop_results_from_wait_for_and_batch_consume_pending_interrupts() {
+        let _lock = crate::interrupt::TEST_LOCK.lock().unwrap();
+        // Standalone wait_for and batch both bubble this cancellation through
+        // dispatch as STOP_MESSAGE; neither may leave Escape for the next call.
+        for source in ["wait_for", "batch"] {
+            crate::interrupt::simulate_interrupt(None);
+            let result = finish_dispatch_result(Err(DispatchError::Message(
+                crate::interrupt::STOP_MESSAGE.to_string(),
+            )));
+            assert!(matches!(
+                result,
+                Err(DispatchError::Message(message)) if message == crate::interrupt::STOP_MESSAGE
+            ), "{source} must preserve the stop response");
+            assert!(
+                !crate::interrupt::take_interrupt(),
+                "{source} must not leave Escape pending for the next dispatch"
+            );
+        }
     }
 }
