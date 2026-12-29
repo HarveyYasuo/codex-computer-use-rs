@@ -87,6 +87,10 @@ impl App {
             should_exit: false,
         }
     }
+
+    pub(crate) fn clear_recent_clicks(&mut self) {
+        self.recent_clicks.clear();
+    }
 }
 
 fn main() {
@@ -463,12 +467,14 @@ fn dispatch_inner(
             let y = req_f64(params, "y")?;
             let button = input::MouseButton::parse(arg_str(params, "mouse_button").as_deref())?;
             let count = arg_i64(params, "click_count").unwrap_or(1).clamp(1, 3) as u32;
-            unit(input::click_at(
+            input::click_at(
                 app.desktop_origin.0 + round(x * app.desktop_scale),
                 app.desktop_origin.1 + round(y * app.desktop_scale),
                 button,
                 count,
-            ))
+            )?;
+            app.clear_recent_clicks();
+            Ok(Value::Null)
         }
         "desktop_scroll" => {
             let x = req_f64(params, "x")?;
@@ -583,7 +589,6 @@ fn needs_restore(window: &sys::WindowInfo) -> bool {
     sys::is_minimized(window.hwnd) || window.rect.left <= -30000 || window.rect.top <= -30000
 }
 
-/// Restore a minimized window and wait for the restore to become visible.
 type Observation = (isize, Option<Vec<u8>>);
 
 fn observe(window: &sys::WindowInfo) -> Observation {
@@ -611,6 +616,7 @@ fn wait_change(window: &sys::WindowInfo, before: Observation) -> bool {
     }
 }
 
+/// Restore a minimized window and wait for the restore to become visible.
 fn prepare_window(window: &sys::WindowInfo) -> Result<(), String> {
     if !needs_restore(window) {
         return Ok(());
@@ -1072,6 +1078,7 @@ impl App {
         sys::ensure_point_on(window.hwnd, screen_x, screen_y)?;
         let before = observe(&window);
         input::click_at(screen_x, screen_y, button, count)?;
+        self.clear_recent_clicks();
         Ok(json!({ "method": "mouse", "changed": wait_change(&window, before) }))
     }
 
@@ -1399,5 +1406,13 @@ mod tests {
         assert_eq!(approved_apps(&meta).as_deref(), Some("process:notepad.exe"));
         let meta = Some(serde_json::json!({ "x-oai-cua-approved-app": 5 }));
         assert_eq!(approved_apps(&meta), None);
+    }
+
+    #[test]
+    fn successful_non_selection_actions_clear_recent_clicks() {
+        let mut app = App::new();
+        app.recent_clicks = vec!["a".into(), "b".into()];
+        app.clear_recent_clicks();
+        assert!(app.recent_clicks.is_empty());
     }
 }

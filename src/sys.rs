@@ -338,12 +338,6 @@ pub fn primary_monitor() -> isize {
     unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY).0 as isize }
 }
 
-/// Raise and focus a window, attaching to the foreground thread when needed.
-/// Raise and focus a window, confirming that it really became foreground.
-///
-/// Keyboard input always goes to the foreground window, so silently continuing
-/// after a failed activation would type into whatever window happens to be in
-/// front. The caller gets an error instead and no input is synthesized.
 /// Refuse to click when another application covers the point. Popups and menus
 /// of the same process are accepted.
 pub fn ensure_point_on(hwnd: HWND, x: i32, y: i32) -> Result<(), String> {
@@ -395,6 +389,11 @@ pub fn foreground_id() -> isize {
     unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize }
 }
 
+/// Raise and focus a window, attaching to the foreground thread when needed.
+/// Confirm that it really became foreground. Keyboard input always goes to the
+/// foreground window, so silently continuing after a failed activation would
+/// type into whatever window happens to be in front. The caller gets an error
+/// instead and no input is synthesized.
 pub fn activate(hwnd: HWND) -> Result<(), String> {
     unsafe {
         if IsIconic(hwnd).as_bool() {

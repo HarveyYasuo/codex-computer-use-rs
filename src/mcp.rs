@@ -1139,6 +1139,7 @@ fn autodraw_run(app: &mut App, mcp: &mut McpState, args: &Value) -> Result<Vec<V
                 "awaiting_review" => {
                     notes.push(ad_job_note(&progress, mcp));
                     drawn += 1;
+                    app.clear_recent_clicks();
                 }
                 "drawing" => return Ok(vec![text(with_speed_note(ad_still_drawing(&progress)))]),
                 _ => return Err(ad_job_problem(&progress)),
@@ -1234,6 +1235,7 @@ fn autodraw_run(app: &mut App, mcp: &mut McpState, args: &Value) -> Result<Vec<V
         let state = progress.get("state").and_then(Value::as_str).unwrap_or("");
         if state == "awaiting_review" {
             drawn += 1;
+            app.clear_recent_clicks();
             let mut note = format!(
                 "layer {} {} {} px",
                 index + 1,
