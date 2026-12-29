@@ -62,12 +62,14 @@ pub(crate) struct App {
     last_tree_ms: u64,
     last_response_bytes: usize,
     should_exit: bool,
+    recent_clicks: Vec<String>,
 }
 
 impl App {
     pub(crate) fn new() -> Self {
         Self {
             uia: None,
+            recent_clicks: Vec::new(),
             recorder: None,
             shots: std::collections::HashMap::new(),
             drag: None,
@@ -287,6 +289,12 @@ pub(crate) fn dispatch(
     }
     crate::overlay::touch();
     crate::interrupt::begin_request();
+    if matches!(
+        method,
+        "drag" | "drag_path" | "type_text" | "press_key" | "desktop_mouse_down"
+    ) {
+        app.recent_clicks.clear();
+    }
     let started = Instant::now();
     let result = dispatch_inner(app, method, params, meta, budget_ms);
     let total_ms = started.elapsed().as_millis() as u64;
@@ -576,6 +584,33 @@ fn needs_restore(window: &sys::WindowInfo) -> bool {
 }
 
 /// Restore a minimized window and wait for the restore to become visible.
+type Observation = (isize, Option<Vec<u8>>);
+
+fn observe(window: &sys::WindowInfo) -> Observation {
+    let signature = capture::capture_window(window.hwnd, window.rect, 0)
+        .ok()
+        .map(|c| c.signature);
+    (sys::foreground_id(), signature)
+}
+
+/// Poll for up to ~600 ms and return as soon as something visibly changes.
+fn wait_change(window: &sys::WindowInfo, before: Observation) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(600);
+    loop {
+        std::thread::sleep(Duration::from_millis(60));
+        let now = observe(window);
+        let changed = now.0 != before.0
+            || match (&before.1, &now.1) {
+                (Some(a), Some(b)) => capture::change_ratio(a, b) > 0.0,
+                (Some(_), None) => true,
+                _ => false,
+            };
+        if changed || Instant::now() >= deadline {
+            return changed;
+        }
+    }
+}
+
 fn prepare_window(window: &sys::WindowInfo) -> Result<(), String> {
     if !needs_restore(window) {
         return Ok(());
@@ -1034,8 +1069,10 @@ impl App {
         let (screen_x, screen_y) =
             self.screen_point(&window, x, y, screenshot_id.as_deref(), "click")?;
         sys::activate(window.hwnd)?;
+        sys::ensure_point_on(window.hwnd, screen_x, screen_y)?;
+        let before = observe(&window);
         input::click_at(screen_x, screen_y, button, count)?;
-        Ok(Value::Null)
+        Ok(json!({ "method": "mouse", "changed": wait_change(&window, before) }))
     }
 
     fn click_element(&mut self, params: &Value) -> Result<Value, String> {
@@ -1046,22 +1083,37 @@ impl App {
 
         let uia = self.uia()?;
         uia.scroll_into_view(window.id, index);
-        let node = uia.cached_node(window.id, index)?;
-        if node.offscreen
-            || node.rect.right <= node.rect.left
-            || node.rect.bottom <= node.rect.top
-            || node.rect.left <= -30_000
-            || node.rect.top <= -30_000
-        {
+        sys::activate(window.hwnd)?;
+        let rect = uia.live_rect(window.id, index)?;
+        let x = rect.left + (rect.right - rect.left) / 2;
+        let y = rect.top + (rect.bottom - rect.top) / 2;
+        sys::ensure_point_on(window.hwnd, x, y)?;
+        self.guard_loop(window.id, index)?;
+        let before = observe(&window);
+        input::click_at(x, y, button, count)?;
+        Ok(json!({ "method": "mouse", "changed": wait_change(&window, before) }))
+    }
+
+    /// Stop a model that keeps re-picking the same tool or option.
+    fn guard_loop(&mut self, window_id: i64, index: usize) -> Result<(), String> {
+        let node = self.uia()?.cached_node(window_id, index)?;
+        let selectable = node
+            .states
+            .iter()
+            .any(|s| matches!(s.as_str(), "selected" | "selectable" | "on" | "off"));
+        let key = format!("{window_id}:{}:{}", node.role, node.name);
+        if selectable && self.recent_clicks.iter().filter(|k| **k == key).count() >= 2 {
             return Err(format!(
-                "element_index {index} is offscreen or has no usable bounds; call activate_window or scroll it into view first"
+                "\"{}\" was already clicked twice and nothing was done with it. Do not select it again: \
+                 use it now (for shapes, drag on the canvas)",
+                node.name
             ));
         }
-        let screen_x = node.rect.left + (node.rect.right - node.rect.left) / 2;
-        let screen_y = node.rect.top + (node.rect.bottom - node.rect.top) / 2;
-        sys::activate(window.hwnd)?;
-        input::click_at(screen_x, screen_y, button, count)?;
-        Ok(Value::Null)
+        self.recent_clicks.push(key);
+        if self.recent_clicks.len() > 6 {
+            self.recent_clicks.remove(0);
+        }
+        Ok(())
     }
 
     fn scroll(&mut self, params: &Value) -> Result<Value, DispatchError> {

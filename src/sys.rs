@@ -344,6 +344,31 @@ pub fn primary_monitor() -> isize {
 /// Keyboard input always goes to the foreground window, so silently continuing
 /// after a failed activation would type into whatever window happens to be in
 /// front. The caller gets an error instead and no input is synthesized.
+/// Refuse to click when another application covers the point. Popups and menus
+/// of the same process are accepted.
+pub fn ensure_point_on(hwnd: HWND, x: i32, y: i32) -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowThreadProcessId, WindowFromPoint,
+    };
+    let hit = unsafe { WindowFromPoint(POINT { x, y }) };
+    let (mut target, mut actual) = (0u32, 0u32);
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut target));
+        GetWindowThreadProcessId(hit, Some(&mut actual));
+    }
+    if target != actual {
+        return Err(format!(
+            "({x}, {y}) is covered by another application; nothing was clicked"
+        ));
+    }
+    Ok(())
+}
+
+/// Handle of the foreground window, used to detect dialogs opened by a click.
+pub fn foreground_id() -> isize {
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as isize }
+}
+
 pub fn activate(hwnd: HWND) -> Result<(), String> {
     unsafe {
         if IsIconic(hwnd).as_bool() {

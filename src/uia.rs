@@ -634,6 +634,29 @@ impl Uia {
             .ok_or_else(|| format!("element_index {index} is not part of the current snapshot"))
     }
 
+    /// Re-read the element right before acting: the cached rectangle may be stale.
+    pub fn live_rect(&self, window_id: i64, index: usize) -> Result<RECT, String> {
+        let element = self.cached_element(window_id, index)?;
+        let node = self.cached_node(window_id, index)?;
+        let stale = |why: &str| format!("element_index {index} is stale ({why}); call get_window_state again");
+        let rect = unsafe { element.CurrentBoundingRectangle() }.map_err(|_| stale("gone"))?;
+        if bstr(unsafe { element.CurrentName() }) != node.name {
+            return Err(stale("its name changed"));
+        }
+        if !unsafe { element.CurrentIsEnabled() }.map(|v| v.as_bool()).unwrap_or(true) {
+            return Err(format!("element_index {index} is disabled"));
+        }
+        if unsafe { element.CurrentIsOffscreen() }.map(|v| v.as_bool()).unwrap_or(false)
+            || rect.right <= rect.left
+            || rect.bottom <= rect.top
+            || rect.left <= -30_000
+            || rect.top <= -30_000
+        {
+            return Err(format!("element_index {index} is offscreen; scroll it into view first"));
+        }
+        Ok(rect)
+    }
+
     /// Raise / scroll / expand / collapse through native UIA patterns.
     pub fn secondary_action(&self, window_id: i64, index: usize, action: &str) -> Result<(), String> {
         let element = self.cached_element(window_id, index)?;

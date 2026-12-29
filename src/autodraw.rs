@@ -817,6 +817,7 @@ mod tests {
                 height: 4,
             }),
             window_id: Some(99),
+            requested_speed: None,
             last_job: Some("job".to_string()),
             layers: vec![json!({ "layer_id": "l" })],
             image_width: 10,

@@ -321,7 +321,7 @@ fn dispatch_tool(
                 .unwrap_or(1)
                 .clamp(1, 3);
             if let Some(index) = args.get("element_index").and_then(Value::as_i64) {
-                call_helper(
+                let done = call_helper(
                     app,
                     "click_element",
                     &json!({
@@ -332,12 +332,13 @@ fn dispatch_tool(
                     }),
                 )?;
                 Ok(vec![text(format!(
-                    "clicked {button} button on element_index {index} ({count} time(s))"
+                    "clicked {button} button on element_index {index} ({count} time(s)){}",
+                    click_outcome(&done)
                 ))])
             } else {
                 let x = number_arg(args, "x")?;
                 let y = number_arg(args, "y")?;
-                call_helper(
+                let done = call_helper(
                     app,
                     "click",
                     &json!({
@@ -349,7 +350,8 @@ fn dispatch_tool(
                     }),
                 )?;
                 Ok(vec![text(format!(
-                    "clicked {button} button at ({x:.0}, {y:.0}) in window {window_id} ({count} time(s))"
+                    "clicked {button} button at ({x:.0}, {y:.0}) in window {window_id} ({count} time(s)){}",
+                    click_outcome(&done)
                 ))])
             }
         }
@@ -1971,6 +1973,16 @@ fn find_text(found: &Value) -> String {
         ));
     }
     out
+}
+
+/// Tell the model what the click did, so it does not retry blindly.
+fn click_outcome(done: &Value) -> String {
+    let method = done.get("method").and_then(Value::as_str).unwrap_or("mouse");
+    if done.get("changed").and_then(Value::as_bool).unwrap_or(false) {
+        format!(" via {method}; the window changed")
+    } else {
+        format!(" via {method}; the click was sent. Small highlights may go unnoticed: check with get_window_state, do not click again")
+    }
 }
 
 fn window_state_text(state: &Value) -> String {
