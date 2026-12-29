@@ -21,7 +21,7 @@ const INSTRUCTIONS: &str = "Computer Use drives the local Windows desktop. Typic
 2. Call computer_use_get_window_state with that id. It returns a screenshot plus an \
 accessibility tree; coordinates are relative to that screenshot (0,0 is its top-left corner). \
 Elements carry a bracketed index such as [42]; pass 42 as element_index. Prefer it over pixel \
-coordinates when the element appears in the tree.
+coordinates when the element appears in the tree, especially on web pages, where loading and scrolling make pixels stale.
 3. If you know what you are looking for, call computer_use_find_elements with a couple of words; \
 it returns only the matching elements with their indices and screenshot-coordinate centres. Otherwise ask for \
 detail='screenshot' to look at the screen, detail='tree' to explore, or detail='both'. The tree \
@@ -888,6 +888,17 @@ where
 }
 
 fn validate_batch(args: &Value) -> Result<Vec<BatchStep>, String> {
+    // A top-level window_id is the default for steps that omit their own.
+    let mut args = args.clone();
+    if let Some(window_id) = args.as_object_mut().and_then(|o| o.remove("window_id")) {
+        let steps = args.get_mut("steps").and_then(Value::as_array_mut);
+        for step in steps.into_iter().flatten() {
+            if let Some(arguments) = step.get_mut("arguments").and_then(Value::as_object_mut) {
+                arguments.entry("window_id").or_insert_with(|| window_id.clone());
+            }
+        }
+    }
+    let args = &args;
     let object = args
         .as_object()
         .ok_or_else(|| "batch arguments must be an object".to_string())?;
@@ -2653,7 +2664,7 @@ fn tool_specs() -> Vec<Value> {
             json!({
                 "type": "object",
                 "properties": {
-                    "steps": {
+                    "window_id": { "type": "integer", "description": "Default window for steps whose arguments omit window_id." }, "steps": {
                         "type": "array",
                         "minItems": 1,
                         "maxItems": 10,
