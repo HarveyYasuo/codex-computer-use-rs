@@ -31,7 +31,7 @@ fresh one).
 4. Act with click, type_text, press_key, scroll, drag, drag_path, set_value, or \
 perform_secondary_action. Use drag_path for any multi-point stroke (a circle, a signature, an \
 arrow): one call with 16-40 points is far cheaper than chaining drag calls. Then call \
-get_window_state again to verify the result.
+get_window_state with incremental=true to verify without rereading the whole tree.
 For short ordered interactions, batch accepts up to 10 click, type_text, press_key, scroll, drag, \
 and wait_for steps. It validates every step first, stops on the first failure or unmatched wait, \
 and has a 25 second total limit. Escape cancels the whole batch.
@@ -2525,7 +2525,7 @@ fn tool_specs() -> Vec<Value> {
              (0,0 = top-left). Send the cheapest detail that answers your question: \
              'screenshot' to look, 'tree' to find an element, 'both' for a full inspection. \
              By default the tree hides offscreen and purely structural nodes, is compact, and \
-             repeats are replaced by a note when nothing changed. Set incremental=true to receive \
+             repeats are replaced by a note when nothing changed. After the first read of a window, use incremental=true to receive \
              added, changed and removed elements relative to the last tree sent to the model. \
              The first read, truncated trees, large changes and projection changes return the full \
              tree. Set full_snapshot=true to request a full tree. element_index values stay stable \
