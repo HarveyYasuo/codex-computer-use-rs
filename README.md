@@ -83,7 +83,9 @@ screen position of that image).
 ### Desktop API
 
 `desktop_get_screenshot` returns `{url}` (absolute screen coordinates, all
-monitors). Input methods take `operation_id` and optional `drag_id`:
+monitors). `desktop_click` requires a recent desktop screenshot and rejects
+coordinates outside that image or after the virtual desktop changes. Input
+methods take `operation_id` and optional `drag_id`:
 `desktop_click`, `desktop_scroll`, `desktop_move`, `desktop_mouse_down`,
 `desktop_mouse_up`, `desktop_type_text`, `desktop_press_key`, `desktop_paste`,
 `desktop_cancel`, `desktop_close`, `desktop_cleanup_mouse_up`.
@@ -264,12 +266,12 @@ Notes:
   one-line note; the ids from the previous snapshot stay valid. Send
   `dedupe: false` to repeat a response, or `full_snapshot: true` to request the
   complete tree while using incremental mode.
-- A screenshot is also omitted when the tree is unchanged **and** a coarse
+- A screenshot is also omitted when a coarse
   perceptual diff says the frame is static: the helper reduces each capture to a
   64×36 luminance thumbnail and counts cells that moved by more than 6/255.
   Below 2 % changed cells (blinking caret, a clock digit) the image is skipped
-  and the response says so. Videos, spinners, toasts, dialogs and any tree change
-  always send a fresh image. `force: true` bypasses the check.
+  and the response says so, even if the accessibility tree changed.
+  `force: true` bypasses the check.
 - Every snapshot stays in the conversation, so the cumulative cost grows with
   each call. Re-read state only after actions that change the screen, and prefer
   `detail: "screenshot"` for visual checks (~1.2k tokens, ~150 ms).
@@ -342,6 +344,9 @@ Notes:
   scroll down/right as documented; `window2.scroll` takes pixel deltas while
   `desktop_scroll` takes wheel units (`120` = one notch). Desktop coordinates
   are screenshot-relative and offset by the virtual-screen origin.
+- `click` and `click_element` restore the cursor position after clicking. If a
+  same-process menu or popup remains under the click point, the cursor stays
+  there so hover-dependent menus do not close.
 - Every pointer move is injected with `SendInput` (absolute, virtual desktop)
   rather than `SetCursorPos`. Only injected input reaches the target as a
   `WM_MOUSEMOVE` stream while a button is held: with `SetCursorPos` a drawing

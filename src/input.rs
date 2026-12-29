@@ -20,6 +20,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
 
+/// Read the current pointer position so a click can restore it afterward.
+pub fn cursor_position() -> Option<POINT> {
+    let mut point = POINT::default();
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) }
+        .ok()
+        .map(|_| point)
+}
+
+/// Restore the pointer without injecting another click or drag event.
+pub fn restore_cursor(point: POINT) -> bool {
+    unsafe { windows::Win32::UI::WindowsAndMessaging::SetCursorPos(point.x, point.y) }.is_ok()
+}
+
 use crate::keys::{parse_chord, Chord};
 
 const WHEEL_DELTA: i32 = 120;

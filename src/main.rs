@@ -45,6 +45,39 @@ struct Shot {
     frame_height: i32,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DesktopShot {
+    origin_x: i32,
+    origin_y: i32,
+    width: i32,
+    height: i32,
+    source_width: i32,
+    source_height: i32,
+    scale: f64,
+}
+
+fn desktop_point(shot: DesktopShot, x: f64, y: f64, screen: RECT) -> Result<(i32, i32), String> {
+    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0
+        || x >= shot.width as f64 || y >= shot.height as f64
+    {
+        return Err(format!(
+            "desktop point ({x}, {y}) is outside the latest screenshot ({}x{})",
+            shot.width, shot.height
+        ));
+    }
+    if screen.left != shot.origin_x
+        || screen.top != shot.origin_y
+        || screen.right - screen.left != shot.source_width
+        || screen.bottom - screen.top != shot.source_height
+    {
+        return Err("the virtual screen changed since desktop_screenshot; capture it again".to_string());
+    }
+    Ok((
+        shot.origin_x + round(x * shot.scale),
+        shot.origin_y + round(y * shot.scale),
+    ))
+}
+
 pub(crate) struct App {
     uia: Option<uia::Uia>,
     recorder: Option<audio::Recorder>,
@@ -52,6 +85,7 @@ pub(crate) struct App {
     drag: Option<(String, input::MouseButton)>,
     desktop_origin: (i32, i32),
     desktop_scale: f64,
+    desktop_shot: Option<DesktopShot>,
     visual: std::collections::HashMap<i64, (i32, i32, Vec<u8>)>,
     stats_calls: u64,
     stats_by_method: std::collections::BTreeMap<String, u64>,
@@ -75,6 +109,7 @@ impl App {
             drag: None,
             desktop_origin: (0, 0),
             desktop_scale: 1.0,
+            desktop_shot: None,
             visual: std::collections::HashMap::new(),
             stats_calls: 0,
             stats_by_method: std::collections::BTreeMap::new(),
@@ -477,6 +512,15 @@ fn dispatch_inner(
             let rect = sys::virtual_screen_rect();
             app.desktop_origin = (rect.left, rect.top);
             app.desktop_scale = capture.scale();
+            app.desktop_shot = Some(DesktopShot {
+                origin_x: rect.left,
+                origin_y: rect.top,
+                width: capture.width,
+                height: capture.height,
+                source_width: capture.source_width,
+                source_height: capture.source_height,
+                scale: capture.scale(),
+            });
             Ok(json!({ "url": capture.data_url() }))
         }
         "desktop_click" => {
@@ -484,14 +528,13 @@ fn dispatch_inner(
             let y = req_f64(params, "y")?;
             let button = input::MouseButton::parse(arg_str(params, "mouse_button").as_deref())?;
             let count = arg_i64(params, "click_count").unwrap_or(1).clamp(1, 3) as u32;
-            input::click_at(
-                app.desktop_origin.0 + round(x * app.desktop_scale),
-                app.desktop_origin.1 + round(y * app.desktop_scale),
-                button,
-                count,
-            )?;
+            let shot = app.desktop_shot.ok_or_else(|| {
+                "take desktop_screenshot before desktop_click so coordinates can be checked".to_string()
+            })?;
+            let (screen_x, screen_y) = desktop_point(shot, x, y, sys::virtual_screen_rect())?;
+            input::click_at(screen_x, screen_y, button, count)?;
             app.clear_recent_clicks();
-            Ok(Value::Null)
+            Ok(json!({ "method": "desktop_mouse", "screen_x": screen_x, "screen_y": screen_y }))
         }
         "desktop_scroll" => {
             let x = req_f64(params, "x")?;
@@ -631,6 +674,28 @@ fn wait_change(window: &sys::WindowInfo, before: Observation) -> bool {
             return changed;
         }
     }
+}
+
+fn click_and_restore_cursor(
+    hwnd: windows::Win32::Foundation::HWND,
+    x: i32,
+    y: i32,
+    button: input::MouseButton,
+    count: u32,
+) -> Result<bool, String> {
+    let original = input::cursor_position();
+    let click_result = input::click_at(x, y, button, count);
+    let cursor_restored = if !should_restore_cursor(sys::same_process_popup_at(hwnd, x, y)) {
+        false
+    } else {
+        original.is_some_and(input::restore_cursor)
+    };
+    click_result?;
+    Ok(cursor_restored)
+}
+
+fn should_restore_cursor(same_process_popup_open: bool) -> bool {
+    !same_process_popup_open
 }
 
 /// Restore a minimized window and wait for the restore to become visible.
@@ -1143,9 +1208,13 @@ impl App {
         sys::activate(window.hwnd)?;
         sys::ensure_point_on(window.hwnd, screen_x, screen_y)?;
         let before = observe(&window);
-        input::click_at(screen_x, screen_y, button, count)?;
+        let cursor_restored = click_and_restore_cursor(window.hwnd, screen_x, screen_y, button, count)?;
         self.clear_recent_clicks();
-        Ok(json!({ "method": "mouse", "changed": wait_change(&window, before) }))
+        Ok(json!({
+            "method": "mouse",
+            "changed": wait_change(&window, before),
+            "cursor_restored": cursor_restored,
+        }))
     }
 
     fn click_element(&mut self, params: &Value) -> Result<Value, String> {
@@ -1163,8 +1232,12 @@ impl App {
         sys::ensure_point_on(window.hwnd, x, y)?;
         self.guard_loop(window.id, index)?;
         let before = observe(&window);
-        input::click_at(x, y, button, count)?;
-        Ok(json!({ "method": "mouse", "changed": wait_change(&window, before) }))
+        let cursor_restored = click_and_restore_cursor(window.hwnd, x, y, button, count)?;
+        Ok(json!({
+            "method": "mouse",
+            "changed": wait_change(&window, before),
+            "cursor_restored": cursor_restored,
+        }))
     }
 
     /// Stop a model that keeps re-picking the same tool or option.
@@ -1501,5 +1574,33 @@ mod tests {
                 "{source} must not leave Escape pending for the next dispatch"
             );
         }
+    }
+
+    #[test]
+    fn desktop_click_requires_recent_screenshot_and_valid_point() {
+        let shot = DesktopShot {
+            origin_x: -1920,
+            origin_y: 0,
+            width: 1280,
+            height: 720,
+            source_width: 2560,
+            source_height: 1440,
+            scale: 2.0,
+        };
+        let screen = RECT {
+            left: -1920,
+            top: 0,
+            right: 640,
+            bottom: 1440,
+        };
+        assert_eq!(desktop_point(shot, 24.0, 31.0, screen).unwrap(), (-1872, 62));
+        assert!(desktop_point(shot, 1280.0, 10.0, screen).is_err());
+        assert!(desktop_point(shot, 10.0, 10.0, RECT { right: 641, ..screen }).is_err());
+    }
+
+    #[test]
+    fn cursor_restore_skips_open_hover_popup() {
+        assert!(should_restore_cursor(false));
+        assert!(!should_restore_cursor(true));
     }
 }

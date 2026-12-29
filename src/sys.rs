@@ -363,6 +363,27 @@ fn point_is_on_target(hwnd: isize, root: isize, target_pid: u32, hit_pid: u32) -
     root == hwnd || (target_pid != 0 && target_pid == hit_pid)
 }
 
+/// True while a same-process popup or menu remains at the clicked point.
+/// Moving the pointer away can dismiss hover-driven menus, so click callers
+/// leave it in place until the menu closes.
+pub fn same_process_popup_at(hwnd: HWND, x: i32, y: i32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetWindowThreadProcessId, WindowFromPoint, GA_ROOT,
+    };
+    let hit = unsafe { WindowFromPoint(POINT { x, y }) };
+    let root = unsafe { GetAncestor(hit, GA_ROOT) };
+    let (mut target_pid, mut hit_pid) = (0u32, 0u32);
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut target_pid));
+        GetWindowThreadProcessId(hit, Some(&mut hit_pid));
+    }
+    same_process_popup(hwnd.0 as isize, root.0 as isize, target_pid, hit_pid)
+}
+
+fn same_process_popup(hwnd: isize, root: isize, target_pid: u32, hit_pid: u32) -> bool {
+    root != hwnd && target_pid != 0 && target_pid == hit_pid
+}
+
 #[cfg(test)]
 mod point_guard_tests {
     use super::*;
@@ -381,6 +402,13 @@ mod point_guard_tests {
     #[test]
     fn blocks_another_process_covering_the_target() {
         assert!(!point_is_on_target(10, 20, 100, 200));
+    }
+
+    #[test]
+    fn recognizes_same_process_popup_for_hover_preservation() {
+        assert!(same_process_popup(10, 20, 100, 100));
+        assert!(!same_process_popup(10, 10, 100, 100));
+        assert!(!same_process_popup(10, 20, 100, 200));
     }
 }
 

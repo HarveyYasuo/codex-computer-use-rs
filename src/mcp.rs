@@ -219,7 +219,6 @@ fn dispatch_tool(
                 }),
             )?;
             let mut blocks = Vec::new();
-            let mut tree_unchanged = false;
             if tree {
                 let tree_text = state
                     .get("accessibility")
@@ -236,7 +235,6 @@ fn dispatch_tool(
                 let unchanged = dedupe
                     && !full_snapshot
                     && (previous.map(|(old, _)| old) == Some(hash) || (incremental && tree_text.ends_with("No elements or text changed.\n")));
-                tree_unchanged = unchanged;
                 if unchanged {
                     mcp.tree_dedupes += 1;
                     mcp.tree_chars_saved += tree_text.len() as u64;
@@ -262,11 +260,16 @@ fn dispatch_tool(
                     .and_then(|shot| shot.get("visualChange"))
                     .and_then(Value::as_f64)
                     .unwrap_or(1.0);
-                // Only skip a screenshot when the tree is also unchanged and the
-                // frame really is static; this is the "nothing happened" case.
+                // Pixel stability is independent of UIA changes: a focused
+                // element can change while Paint's screenshot remains static.
                 mcp.last_visual_change = Some(visual_change as f32);
-                mcp.last_image_skipped = !force && tree && tree_unchanged && visual_change <= 0.02;
-                if !force && tree && tree_unchanged && visual_change <= 0.02 {
+                mcp.last_image_skipped = should_skip_screenshot(force, visual_change);
+                eprintln!(
+                    "codex-computer-use: window {window_id} visual_change={:.4} screenshot_skipped={}",
+                    visual_change,
+                    mcp.last_image_skipped
+                );
+                if mcp.last_image_skipped {
                     mcp.image_skips += 1;
                     if let Some(shot) = state
                         .get("screenshots")
@@ -668,6 +671,10 @@ fn dispatch_tool(
         }
         other => Err(format!("unknown computer-use tool: {other}")),
     }
+}
+
+fn should_skip_screenshot(force: bool, visual_change: f64) -> bool {
+    !force && visual_change <= 0.02
 }
 
 const BATCH_LIMIT: Duration = Duration::from_secs(25);
@@ -3235,6 +3242,14 @@ mod tests {
             .expect("get_window_state tool should be registered");
         assert_eq!(state["inputSchema"]["properties"]["incremental"]["type"], "boolean");
         assert_eq!(state["inputSchema"]["properties"]["full_snapshot"]["type"], "boolean");
+    }
+
+    #[test]
+    fn static_screenshot_is_skipped_even_when_the_accessibility_tree_changes() {
+        assert!(should_skip_screenshot(false, 0.0));
+        assert!(should_skip_screenshot(false, 0.019));
+        assert!(!should_skip_screenshot(false, 0.021));
+        assert!(!should_skip_screenshot(true, 0.0));
     }
 
     #[test]
