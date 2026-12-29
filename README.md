@@ -181,6 +181,7 @@ windows, read state, act, and verify.
 | `computer_use_list_windows` | Enumerate targetable windows with HWNDs |
 | `computer_use_get_window_state` | Screenshot (image block) + accessibility tree |
 | `computer_use_wait_for` | Wait locally for a UI Automation element to appear, disappear, or change value |
+| `computer_use_batch` | Validate and run up to 10 ordered window actions in one call |
 | `computer_use_activate_window` | Restore/raise a window |
 | `computer_use_click` | Click by `element_index` or screenshot coordinates |
 | `computer_use_type_text` | Type text (clipboard paste with fallback) |
@@ -221,6 +222,22 @@ Notes:
   or name against its first poll, using `automation_id` or UI Automation's
   `RuntimeId` to keep tracking the same element when its name changes. A
   truncated/incomplete tree cannot satisfy `disappears`.
+
+- `batch` accepts `steps: [{action, arguments}]` for `click`, `type_text`,
+  `press_key`, `scroll`, `drag` and `wait_for`. It validates every step before
+  running any, rejects nested batches, and stops after the first action error
+  or `wait_for` result with `matched:false`. The response includes each
+  attempted step and the number left unexecuted. The total limit is 25 seconds;
+  physical Escape cancels the whole batch. Since `wait_for` replaces the UIA
+  snapshot, a later click using `element_index` is rejected. Use coordinates or
+  put the element click before the wait.
+
+  ```json
+  {"steps":[
+    {"action":"click","arguments":{"window_id":123,"element_index":34}},
+    {"action":"wait_for","arguments":{"window_id":123,"condition":"appears","text":"Se muestra 1"}}
+  ]}
+  ```
 
 - `get_window_state` accepts `detail` (`both` | `screenshot` | `tree`, default `both`),
   `compact` (default `true`), `visible_only` (default `true`), `dedupe` (default

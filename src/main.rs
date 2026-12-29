@@ -10,7 +10,7 @@ mod autodraw;
 mod capture;
 mod input;
 mod interrupt;
-mod keys;
+pub(crate) mod keys;
 mod mcp;
 mod overlay;
 mod protocol;

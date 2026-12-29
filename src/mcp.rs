@@ -32,6 +32,9 @@ fresh one).
 perform_secondary_action. Use drag_path for any multi-point stroke (a circle, a signature, an \
 arrow): one call with 16-40 points is far cheaper than chaining drag calls. Then call \
 get_window_state again to verify the result.
+For short ordered interactions, batch accepts up to 10 click, type_text, press_key, scroll, drag, \
+and wait_for steps. It validates every step first, stops on the first failure or unmatched wait, \
+and has a 25 second total limit. Escape cancels the whole batch.
 5. Use activate_window if a window is minimized and cannot be captured. launch_app opens an app \
 (a process name such as notepad, a shell:AppsFolder id, or a path) and reports ready=true once \
 the window can accept input.
@@ -169,6 +172,7 @@ fn dispatch_tool(
     args: &Value,
 ) -> Result<Vec<Value>, String> {
     match name {
+        "batch" => dispatch_batch(app, mcp, args),
         "list_windows" => {
             let windows = call_helper(app, "list_windows", &json!({}))?;
             Ok(vec![text(list_windows_text(&windows))])
@@ -658,6 +662,355 @@ fn dispatch_tool(
         }
         other => Err(format!("unknown computer-use tool: {other}")),
     }
+}
+
+const BATCH_LIMIT: Duration = Duration::from_secs(25);
+
+#[derive(Clone, Debug)]
+struct BatchStep {
+    action: String,
+    arguments: Value,
+}
+
+fn dispatch_batch(
+    app: &mut App,
+    mcp: &mut McpState,
+    args: &Value,
+) -> Result<Vec<Value>, String> {
+    let _batch_request = crate::interrupt::RequestGuard::begin();
+    let validated = validate_batch(args);
+    if crate::interrupt::take_interrupt() {
+        return Err(crate::interrupt::STOP_MESSAGE.to_string());
+    }
+    let steps = validated.map_err(|error| {
+        let unexecuted = args
+            .get("steps")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        format!("{error}; executed 0, unexecuted {unexecuted}")
+    })?;
+    let report = run_batch_sequence(
+        &steps,
+        |step, timeout_override| {
+            let mut step_args = step.arguments.clone();
+            if let Some(timeout_ms) = timeout_override {
+                step_args["timeout_ms"] = json!(timeout_ms);
+            }
+            let blocks = dispatch_tool(app, mcp, &step.action, &step_args)?;
+            Ok(blocks
+                .iter()
+                .filter_map(|block| block.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n"))
+        },
+        crate::interrupt::take_interrupt,
+    )?;
+    Ok(vec![text(batch_report_value(steps.len(), &report).to_string())])
+}
+
+#[derive(Debug)]
+struct BatchReport {
+    completed: Vec<Value>,
+    stop_reason: Option<String>,
+}
+
+fn batch_report_value(total: usize, report: &BatchReport) -> Value {
+    json!({
+        "executed": report.completed.len(),
+        "unexecuted": total.saturating_sub(report.completed.len()),
+        "stopped": report.stop_reason.is_some(),
+        "stop_reason": report.stop_reason,
+        "steps": report.completed,
+    })
+}
+
+fn run_batch_sequence<F, C>(
+    steps: &[BatchStep],
+    mut execute_step: F,
+    mut canceled: C,
+) -> Result<BatchReport, String>
+where
+    F: FnMut(&BatchStep, Option<u64>) -> Result<String, String>,
+    C: FnMut() -> bool,
+{
+    let started = Instant::now();
+    let mut completed = Vec::new();
+    let mut stop_reason = None;
+
+    for (index, step) in steps.iter().enumerate() {
+        if canceled() {
+            stop_reason = Some(crate::interrupt::STOP_MESSAGE.to_string());
+            break;
+        }
+        let remaining = BATCH_LIMIT.saturating_sub(started.elapsed());
+        if remaining < Duration::from_millis(500) {
+            stop_reason = Some(format!(
+                "batch time limit reached before step {}",
+                index + 1
+            ));
+            break;
+        }
+
+        let timeout_override = if step.action == "wait_for" {
+            let requested_ms = step
+                .arguments
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(5_000);
+            // Leave a 500 ms margin for wait_for's minimum UIA walk budget.
+            let available_ms = remaining.as_millis().saturating_sub(500);
+            if available_ms == 0 {
+                stop_reason = Some(format!(
+                    "batch time limit reached before step {}",
+                    index + 1
+                ));
+                break;
+            }
+            Some(requested_ms.min(available_ms as u64))
+        } else {
+            None
+        };
+
+        let outcome = execute_step(step, timeout_override);
+        match outcome {
+            Ok(result_text) => {
+                let wait_failed = batch_wait_failed(&step.action, &result_text);
+                completed.push(json!({
+                    "step": index + 1,
+                    "action": step.action,
+                    "isError": false,
+                    "result": result_text,
+                }));
+                if wait_failed {
+                    stop_reason = Some(format!(
+                        "wait_for at step {} returned matched:false",
+                        index + 1
+                    ));
+                    break;
+                }
+            }
+            Err(message) => {
+                if message == crate::interrupt::STOP_MESSAGE {
+                    completed.push(json!({
+                        "step": index + 1,
+                        "action": step.action,
+                        "isError": true,
+                        "result": message,
+                    }));
+                    stop_reason = Some(crate::interrupt::STOP_MESSAGE.to_string());
+                    break;
+                }
+                completed.push(json!({
+                    "step": index + 1,
+                    "action": step.action,
+                    "isError": true,
+                    "result": message,
+                }));
+                stop_reason = Some(format!("step {} failed", index + 1));
+                break;
+            }
+        }
+
+        if canceled() {
+            stop_reason = Some(crate::interrupt::STOP_MESSAGE.to_string());
+            break;
+        }
+
+        if started.elapsed() >= BATCH_LIMIT && index + 1 < steps.len() {
+            stop_reason = Some("batch time limit reached".to_string());
+            break;
+        }
+    }
+
+    Ok(BatchReport {
+        completed,
+        stop_reason,
+    })
+}
+
+fn validate_batch(args: &Value) -> Result<Vec<BatchStep>, String> {
+    let object = args
+        .as_object()
+        .ok_or_else(|| "batch arguments must be an object".to_string())?;
+    if object.keys().any(|key| key != "steps") {
+        return Err("batch accepts only the steps property".to_string());
+    }
+    let raw_steps = args
+        .get("steps")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "batch requires a steps array".to_string())?;
+    if raw_steps.is_empty() || raw_steps.len() > 10 {
+        return Err(format!(
+            "batch requires 1 to 10 steps; it has {}",
+            raw_steps.len()
+        ));
+    }
+
+    let mut steps = Vec::with_capacity(raw_steps.len());
+    let mut saw_wait_for = false;
+    for (index, raw) in raw_steps.iter().enumerate() {
+        let step_number = index + 1;
+        let object = raw
+            .as_object()
+            .ok_or_else(|| format!("batch step {step_number} must be an object"))?;
+        if object.keys().any(|key| key != "action" && key != "arguments") {
+            return Err(format!(
+                "batch step {step_number} accepts only action and arguments"
+            ));
+        }
+        let action = raw
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("batch step {step_number} requires an action string"))?
+            .to_string();
+        if !matches!(
+            action.as_str(),
+            "click" | "type_text" | "press_key" | "scroll" | "drag" | "wait_for"
+        ) {
+            return Err(format!(
+                "batch step {step_number} has unsupported action {action:?}"
+            ));
+        }
+        let arguments = raw
+            .get("arguments")
+            .cloned()
+            .ok_or_else(|| format!("batch step {step_number} requires arguments"))?;
+        validate_batch_step(&action, &arguments)
+            .map_err(|error| format!("batch step {step_number}: {error}"))?;
+        if saw_wait_for && action == "click" && arguments.get("element_index").is_some() {
+            return Err(format!(
+                "batch step {step_number}: click by element_index is unsafe after wait_for replaces the snapshot; use coordinates or move the click before wait_for"
+            ));
+        }
+        saw_wait_for |= action == "wait_for";
+        steps.push(BatchStep { action, arguments });
+    }
+    Ok(steps)
+}
+
+fn validate_batch_step(action: &str, args: &Value) -> Result<(), String> {
+    let object = args
+        .as_object()
+        .ok_or_else(|| "arguments must be an object".to_string())?;
+    let allowed: &[&str] = match action {
+        "click" => &["window_id", "element_index", "x", "y", "mouse_button", "click_count"],
+        "type_text" => &["window_id", "text"],
+        "press_key" => &["window_id", "key"],
+        "scroll" => &["window_id", "x", "y", "scroll_x", "scroll_y"],
+        "drag" => &["window_id", "from_x", "from_y", "to_x", "to_y"],
+        "wait_for" => &["window_id", "condition", "text", "role", "timeout_ms"],
+        _ => return Err("unsupported action".to_string()),
+    };
+    if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(format!("unknown argument {key:?}"));
+    }
+    let window_id = args
+        .get("window_id")
+        .and_then(Value::as_i64)
+        .filter(|id| *id > 0)
+        .ok_or_else(|| "window_id is required and must be a positive integer".to_string())?;
+    let _ = window_id;
+
+    match action {
+        "click" => {
+            let has_index = args.get("element_index").is_some();
+            if has_index {
+                if args.get("element_index").and_then(Value::as_u64).is_none() {
+                    return Err("element_index must be a non-negative integer".to_string());
+                }
+                if args.get("x").is_some() || args.get("y").is_some() {
+                    return Err("use element_index or x/y coordinates, not both".to_string());
+                }
+            } else {
+                batch_number(args, "x")?;
+                batch_number(args, "y")?;
+            }
+            if let Some(button) = args.get("mouse_button") {
+                if !matches!(button.as_str(), Some("left" | "right" | "middle")) {
+                    return Err("mouse_button must be left, right, or middle".to_string());
+                }
+            }
+            if let Some(count) = args.get("click_count") {
+                if !matches!(count.as_i64(), Some(1..=3)) {
+                    return Err("click_count must be an integer from 1 to 3".to_string());
+                }
+            }
+        }
+        "type_text" => {
+            batch_string(args, "text", false)?;
+        }
+        "press_key" => {
+            let key = batch_string(args, "key", true)?;
+            crate::keys::parse_chord(&key)?;
+        }
+        "scroll" => {
+            batch_number(args, "x")?;
+            batch_number(args, "y")?;
+            batch_optional_number(args, "scroll_x")?;
+            batch_optional_number(args, "scroll_y")?;
+        }
+        "drag" => {
+            for name in ["from_x", "from_y", "to_x", "to_y"] {
+                batch_number(args, name)?;
+            }
+        }
+        "wait_for" => {
+            let condition = batch_string(args, "condition", true)?;
+            if !matches!(condition.as_str(), "appears" | "disappears" | "value_changes") {
+                return Err("condition must be appears, disappears, or value_changes".to_string());
+            }
+            let has_text = args.get("text").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+            let has_role = args.get("role").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty());
+            if !has_text && !has_role {
+                return Err("wait_for requires non-empty text and/or role".to_string());
+            }
+            for name in ["text", "role"] {
+                if args.get(name).is_some() && args.get(name).and_then(Value::as_str).is_none() {
+                    return Err(format!("{name} must be a string"));
+                }
+            }
+            if let Some(timeout) = args.get("timeout_ms") {
+                if !matches!(timeout.as_i64(), Some(1..=12000)) {
+                    return Err("timeout_ms must be an integer from 1 to 12000".to_string());
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+fn batch_string(args: &Value, name: &str, non_empty: bool) -> Result<String, String> {
+    let value = args
+        .get(name)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{name} is required and must be a string"))?;
+    if non_empty && value.trim().is_empty() {
+        return Err(format!("{name} must not be empty"));
+    }
+    Ok(value.to_string())
+}
+
+fn batch_number(args: &Value, name: &str) -> Result<f64, String> {
+    args.get(name)
+        .and_then(Value::as_f64)
+        .filter(|number| number.is_finite())
+        .ok_or_else(|| format!("{name} is required and must be a finite number"))
+}
+
+fn batch_optional_number(args: &Value, name: &str) -> Result<(), String> {
+    if args.get(name).is_some() {
+        batch_number(args, name)?;
+    }
+    Ok(())
+}
+
+fn batch_wait_failed(action: &str, result_text: &str) -> bool {
+    action == "wait_for"
+        && serde_json::from_str::<Value>(result_text)
+            .ok()
+            .and_then(|result| result.get("matched").and_then(Value::as_bool))
+            == Some(false)
 }
 
 // ---- AutoDraw extension ---------------------------------------------------
@@ -2201,6 +2554,41 @@ fn tool_specs() -> Vec<Value> {
             }),
         ),
         tool(
+            "batch",
+            "Run 1-10 window actions in order. Every step is validated before the first action. \
+             The batch stops on the first action error or wait_for matched:false and reports each \
+             attempted result plus the number of unexecuted steps. Total time is limited to 25 s; \
+             Escape cancels the whole batch. A click by element_index after wait_for is rejected \
+             because wait_for replaces the cached snapshot; use coordinates or put the click first.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 10,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "action": {
+                                    "type": "string",
+                                    "enum": ["click", "type_text", "press_key", "scroll", "drag", "wait_for"]
+                                },
+                                "arguments": {
+                                    "type": "object",
+                                    "description": "Arguments for the corresponding standalone tool."
+                                }
+                            },
+                            "required": ["action", "arguments"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["steps"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
             "activate_window",
             "Raise and focus a window. Use it when a window is minimized and get_window_state \
              cannot capture it.",
@@ -2840,6 +3228,148 @@ mod tests {
         );
         assert_eq!(wait["inputSchema"]["properties"]["timeout_ms"]["default"], 5000);
         assert_eq!(wait["inputSchema"]["properties"]["timeout_ms"]["maximum"], 12000);
+    }
+
+    #[test]
+    fn batch_schema_limits_steps_to_ten_and_lists_only_supported_actions() {
+        let batch = tool_specs()
+            .into_iter()
+            .find(|spec| spec["name"] == "batch")
+            .expect("batch tool should be registered");
+        let steps = &batch["inputSchema"]["properties"]["steps"];
+        assert_eq!(steps["minItems"], 1);
+        assert_eq!(steps["maxItems"], 10);
+        assert_eq!(
+            steps["items"]["properties"]["action"]["enum"],
+            json!(["click", "type_text", "press_key", "scroll", "drag", "wait_for"])
+        );
+    }
+
+    #[test]
+    fn batch_validates_every_step_before_execution() {
+        let args = json!({
+            "steps": [
+                {"action": "type_text", "arguments": {"window_id": 7, "text": "would run"}},
+                {"action": "press_key", "arguments": {"window_id": 7, "key": "NotAKey"}}
+            ]
+        });
+        let error = validate_batch(&args).unwrap_err();
+        assert!(error.contains("step 2"));
+        assert!(error.contains("unsupported key"));
+    }
+
+    #[test]
+    fn batch_rejects_nesting_and_snapshot_stale_element_clicks() {
+        let nested = json!({
+            "steps": [{"action": "batch", "arguments": {"steps": []}}]
+        });
+        assert!(validate_batch(&nested).unwrap_err().contains("unsupported action"));
+
+        let stale = json!({
+            "steps": [
+                {"action": "wait_for", "arguments": {"window_id": 7, "condition": "appears", "text": "Go"}},
+                {"action": "click", "arguments": {"window_id": 7, "element_index": 4}}
+            ]
+        });
+        assert!(validate_batch(&stale).unwrap_err().contains("snapshot"));
+
+        let coordinates = json!({
+            "steps": [
+                {"action": "wait_for", "arguments": {"window_id": 7, "condition": "appears", "text": "Go"}},
+                {"action": "click", "arguments": {"window_id": 7, "x": 10, "y": 12}}
+            ]
+        });
+        assert_eq!(validate_batch(&coordinates).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn batch_wait_false_is_a_stop_condition() {
+        assert!(batch_wait_failed("wait_for", r#"{"matched":false}"#));
+        assert!(!batch_wait_failed("wait_for", r#"{"matched":true}"#));
+        assert!(!batch_wait_failed("click", r#"{"matched":false}"#));
+    }
+
+    #[test]
+    fn batch_execution_stops_on_first_error_and_reports_remaining_steps() {
+        let args = json!({"steps": [
+            {"action": "type_text", "arguments": {"window_id": 7, "text": "one"}},
+            {"action": "press_key", "arguments": {"window_id": 7, "key": "Return"}},
+            {"action": "type_text", "arguments": {"window_id": 7, "text": "three"}}
+        ]});
+        let steps = validate_batch(&args).unwrap();
+        let mut called = Vec::new();
+        let report = run_batch_sequence(
+            &steps,
+            |step, _| {
+                called.push(step.action.clone());
+                if called.len() == 2 {
+                    Err("simulated failure".to_string())
+                } else {
+                    Ok(format!("{} completed", step.action))
+                }
+            },
+            || false,
+        )
+        .unwrap();
+
+        assert_eq!(called, vec!["type_text", "press_key"]);
+        let value = batch_report_value(steps.len(), &report);
+        assert_eq!(value["executed"], 2);
+        assert_eq!(value["unexecuted"], 1);
+        assert_eq!(value["steps"][1]["isError"], true);
+        assert_eq!(value["steps"][1]["result"], "simulated failure");
+    }
+
+    #[test]
+    fn batch_execution_stops_when_wait_for_does_not_match() {
+        let args = json!({"steps": [
+            {"action": "wait_for", "arguments": {"window_id": 7, "condition": "appears", "text": "Ready"}},
+            {"action": "press_key", "arguments": {"window_id": 7, "key": "Return"}}
+        ]});
+        let steps = validate_batch(&args).unwrap();
+        let mut called = 0;
+        let report = run_batch_sequence(
+            &steps,
+            |_step, timeout| {
+                called += 1;
+                assert!(timeout.is_some());
+                Ok(r#"{"matched":false,"truncated":false}"#.to_string())
+            },
+            || false,
+        )
+        .unwrap();
+        assert_eq!(called, 1);
+        let value = batch_report_value(steps.len(), &report);
+        assert_eq!(value["executed"], 1);
+        assert_eq!(value["unexecuted"], 1);
+        assert!(value["stop_reason"].as_str().unwrap().contains("matched:false"));
+    }
+
+    #[test]
+    fn batch_cancellation_stops_before_the_next_step() {
+        let args = json!({"steps": [
+            {"action": "press_key", "arguments": {"window_id": 7, "key": "Return"}},
+            {"action": "press_key", "arguments": {"window_id": 7, "key": "Return"}}
+        ]});
+        let steps = validate_batch(&args).unwrap();
+        let mut called = 0;
+        let mut checks = 0;
+        let report = run_batch_sequence(
+            &steps,
+            |_, _| {
+                called += 1;
+                Ok("done".to_string())
+            },
+            || {
+                checks += 1;
+                checks == 2
+            },
+        )
+        .unwrap();
+        assert_eq!(called, 1);
+        assert_eq!(report.completed.len(), 1);
+        assert_eq!(report.stop_reason.as_deref(), Some(crate::interrupt::STOP_MESSAGE));
+        assert_eq!(batch_report_value(steps.len(), &report)["unexecuted"], 1);
     }
 
     #[test]
