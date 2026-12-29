@@ -198,4 +198,18 @@ mod tests {
         let err = serde_json::to_value(Response::err(8, "boom")).unwrap();
         assert_eq!(err, json!({ "id": 8, "ok": false, "error": "boom" }));
     }
+
+    #[test]
+    fn serializes_click_outcome_as_json_lines_object() {
+        let line = serde_json::to_string(&Response::ok(
+            9,
+            json!({ "method": "mouse", "changed": true }),
+        ))
+        .unwrap();
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            response,
+            json!({ "id": 9, "ok": true, "result": { "method": "mouse", "changed": true } })
+        );
+    }
 }

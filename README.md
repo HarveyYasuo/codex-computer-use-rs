@@ -43,8 +43,8 @@ so does computer-audio recording (`app: "computer-audio"`).
 | `get_window` | `{id, app?}` | `Window` |
 | `get_window_state` | `{window, include_screenshot, include_text}` | `{window, screenshots, accessibility}` |
 | `activate_window` | `{window}` | `null` |
-| `click` | `{window, x, y, screenshotId?, click_count, mouse_button}` | `null` |
-| `click_element` | `{window, element_index, click_count, mouse_button}` | `null` |
+| `click` | `{window, x, y, screenshotId?, click_count, mouse_button}` | `{"method":"mouse","changed":bool}` |
+| `click_element` | `{window, element_index, click_count, mouse_button}` | `{"method":"mouse","changed":bool}` |
 | `scroll` | `{window, x, y, screenshotId?, scrollX, scrollY}` | `null` |
 | `scroll_element` | `{window, element_index, scrollX, scrollY}` | `null` |
 | `drag` | `{window, from_x, from_y, to_x, to_y, screenshotId?}` | `null` |
