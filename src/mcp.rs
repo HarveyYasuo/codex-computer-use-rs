@@ -187,6 +187,8 @@ fn dispatch_tool(
                 .unwrap_or(true);
             let dedupe = args.get("dedupe").and_then(Value::as_bool).unwrap_or(true);
             let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+            let incremental = args.get("incremental").and_then(Value::as_bool).unwrap_or(false);
+            let full_snapshot = args.get("full_snapshot").and_then(Value::as_bool).unwrap_or(false);
             let include_text = args
                 .get("include_text")
                 .and_then(Value::as_bool)
@@ -212,6 +214,8 @@ fn dispatch_tool(
                     "compact": compact,
                     "visible_only": visible_only,
                     "max_dimension": max_dimension,
+                    "incremental": incremental,
+                    "full_snapshot": full_snapshot,
                 }),
             )?;
             let mut blocks = Vec::new();
@@ -229,13 +233,15 @@ fn dispatch_tool(
                     hasher.finish()
                 };
                 let previous = mcp.trees.insert(window_id, (hash, tree_text.len()));
-                let unchanged = dedupe && previous.map(|(old, _)| old) == Some(hash);
+                let unchanged = dedupe
+                    && !full_snapshot
+                    && previous.map(|(old, _)| old) == Some(hash);
                 tree_unchanged = unchanged;
                 if unchanged {
                     mcp.tree_dedupes += 1;
                     mcp.tree_chars_saved += tree_text.len() as u64;
                     blocks.push(text(format!(
-                        "{}Accessibility tree unchanged since the previous snapshot ({} chars); the element ids from that snapshot are still valid. Send dedupe=false to get it again.",
+                        "{}Accessibility tree response unchanged ({} chars); the element ids from that snapshot are still valid. Send dedupe=false to repeat it, or full_snapshot=true for the complete tree.",
                         header_text(&state),
                         tree_text.len()
                     )));
@@ -847,7 +853,6 @@ fn validate_batch(args: &Value) -> Result<Vec<BatchStep>, String> {
     }
 
     let mut steps = Vec::with_capacity(raw_steps.len());
-    let mut saw_wait_for = false;
     for (index, raw) in raw_steps.iter().enumerate() {
         let step_number = index + 1;
         let object = raw
@@ -877,12 +882,6 @@ fn validate_batch(args: &Value) -> Result<Vec<BatchStep>, String> {
             .ok_or_else(|| format!("batch step {step_number} requires arguments"))?;
         validate_batch_step(&action, &arguments)
             .map_err(|error| format!("batch step {step_number}: {error}"))?;
-        if saw_wait_for && action == "click" && arguments.get("element_index").is_some() {
-            return Err(format!(
-                "batch step {step_number}: click by element_index is unsafe after wait_for replaces the snapshot; use coordinates or move the click before wait_for"
-            ));
-        }
-        saw_wait_for |= action == "wait_for";
         steps.push(BatchStep { action, arguments });
     }
     Ok(steps)
@@ -2447,7 +2446,11 @@ fn tool_specs() -> Vec<Value> {
              (0,0 = top-left). Send the cheapest detail that answers your question: \
              'screenshot' to look, 'tree' to find an element, 'both' for a full inspection. \
              By default the tree hides offscreen and purely structural nodes, is compact, and \
-             repeats are replaced by a note when nothing changed.",
+             repeats are replaced by a note when nothing changed. Set incremental=true to receive \
+             added, changed and removed elements relative to the last tree sent to the model. \
+             The first read, truncated trees, large changes and projection changes return the full \
+             tree. Set full_snapshot=true to request a full tree. element_index values stay stable \
+             for a RuntimeId while it exists; removed indices are never reused.",
             json!({
                 "type": "object",
                 "properties": {
@@ -2481,6 +2484,14 @@ fn tool_specs() -> Vec<Value> {
                     "include_text": {
                         "type": "boolean",
                         "description": "Include document text and selected text in the tree response. Defaults to true."
+                    },
+                    "incremental": {
+                        "type": "boolean",
+                        "description": "Return only added, changed and removed elements since the last get_window_state tree sent to the model. First, truncated, high-change and projection-change snapshots return the full tree. Defaults to false."
+                    },
+                    "full_snapshot": {
+                        "type": "boolean",
+                        "description": "Force a complete accessibility tree even when incremental=true. Defaults to false."
                     }
                 },
                 "required": ["window_id"],
@@ -2558,8 +2569,8 @@ fn tool_specs() -> Vec<Value> {
             "Run 1-10 window actions in order. Every step is validated before the first action. \
              The batch stops on the first action error or wait_for matched:false and reports each \
              attempted result plus the number of unexecuted steps. Total time is limited to 25 s; \
-             Escape cancels the whole batch. A click by element_index after wait_for is rejected \
-             because wait_for replaces the cached snapshot; use coordinates or put the click first.",
+             Escape cancels the whole batch. Stable element_index values remain tied to their \
+             RuntimeId across wait_for; if the element was removed, the click returns an error.",
             json!({
                 "type": "object",
                 "properties": {
@@ -3217,6 +3228,16 @@ mod tests {
     }
 
     #[test]
+    fn get_window_state_schema_has_incremental_and_full_snapshot_options() {
+        let state = tool_specs()
+            .into_iter()
+            .find(|spec| spec["name"] == "get_window_state")
+            .expect("get_window_state tool should be registered");
+        assert_eq!(state["inputSchema"]["properties"]["incremental"]["type"], "boolean");
+        assert_eq!(state["inputSchema"]["properties"]["full_snapshot"]["type"], "boolean");
+    }
+
+    #[test]
     fn wait_for_schema_has_supported_conditions_and_timeout_limit() {
         let wait = tool_specs()
             .into_iter()
@@ -3259,7 +3280,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_rejects_nesting_and_snapshot_stale_element_clicks() {
+    fn batch_rejects_nesting_and_allows_stable_click_after_wait() {
         let nested = json!({
             "steps": [{"action": "batch", "arguments": {"steps": []}}]
         });
@@ -3271,7 +3292,7 @@ mod tests {
                 {"action": "click", "arguments": {"window_id": 7, "element_index": 4}}
             ]
         });
-        assert!(validate_batch(&stale).unwrap_err().contains("snapshot"));
+        assert_eq!(validate_batch(&stale).unwrap().len(), 2);
 
         let coordinates = json!({
             "steps": [

@@ -749,6 +749,8 @@ impl App {
         let mut window = window_from_params(params)?;
         let include_screenshot = arg_bool(params, "include_screenshot").unwrap_or(true);
         let include_text = arg_bool(params, "include_text").unwrap_or(false);
+        let incremental = arg_bool(params, "incremental").unwrap_or(false)
+            && !arg_bool(params, "full_snapshot").unwrap_or(false);
         if !include_screenshot && !include_text {
             return Err(
                 "get_window_state must request include_text, include_screenshot, or both"
@@ -833,6 +835,8 @@ impl App {
                 walk_budget,
                 compact,
                 visible_only,
+                true,
+                incremental,
             )?;
             eprintln!(
                 "codex-computer-use: accessibility {} nodes in {}ms",
@@ -1049,7 +1053,7 @@ impl App {
         );
         let snapshot =
             self.uia()?
-                .snapshot(window.id, window.hwnd, true, walk_budget, true, true)?;
+                .snapshot(window.id, window.hwnd, true, walk_budget, true, true, false, false)?;
 
         let mut matches: Vec<Value> = Vec::new();
         for node in &snapshot.nodes {
@@ -1170,7 +1174,7 @@ impl App {
             .states
             .iter()
             .any(|s| matches!(s.as_str(), "selected" | "selectable" | "on" | "off"));
-        let key = format!("{window_id}:{}:{}", node.role, node.name);
+        let key = format!("{window_id}:{index}");
         if selectable && self.recent_clicks.iter().filter(|k| **k == key).count() >= 2 {
             return Err(format!(
                 "\"{}\" was already clicked twice and nothing was done with it. Do not select it again: \

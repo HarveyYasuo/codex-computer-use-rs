@@ -228,9 +228,10 @@ Notes:
   running any, rejects nested batches, and stops after the first action error
   or `wait_for` result with `matched:false`. The response includes each
   attempted step and the number left unexecuted. The total limit is 25 seconds;
-  physical Escape cancels the whole batch. Since `wait_for` replaces the UIA
-  snapshot, a later click using `element_index` is rejected. Use coordinates or
-  put the element click before the wait.
+  physical Escape cancels the whole batch. `wait_for` can refresh internal UIA
+  state without advancing the incremental tree baseline. Element indices stay
+  tied to their RuntimeId while the element exists; a removed index errors and
+  is never reused.
 
   ```json
   {"steps":[
@@ -241,7 +242,15 @@ Notes:
 
 - `get_window_state` accepts `detail` (`both` | `screenshot` | `tree`, default `both`),
   `compact` (default `true`), `visible_only` (default `true`), `dedupe` (default
-  `true`) and `max_dimension` (default `1280`). On a full YouTube page the
+  `true`), `incremental` (default `false`), `full_snapshot` (default `false`)
+  and `max_dimension` (default `1280`). With `incremental: true`, it returns
+  only added, changed and removed elements relative to the last tree sent to
+  the model. The first read, a truncated tree, a projection change or many
+  changed elements returns a complete tree; truncated trees never report
+  removals. `full_snapshot: true` forces a complete tree. UIA indices remain
+  stable by RuntimeId and deleted indices are never reused. Internal snapshots
+  from `wait_for` and `find_elements` do not advance the sent-tree baseline.
+  On a full YouTube page the
   accessibility tree shrinks from ~121k characters (~30k tokens) to ~17.5k
   characters (~4.4k tokens) — an 86% reduction — because offscreen and purely
   structural nodes are dropped, `AutomationId`/`Raise` lines are removed and the
@@ -251,9 +260,10 @@ Notes:
 - Screenshots are downscaled so the longest side is 1280 px (1920×1080 → 1280×720,
   ~1.2k tokens instead of ~2.8k). Coordinates stay in the returned image's space
   and are mapped back to the screen automatically.
-- Identical consecutive trees for the same window are replaced by a one-line
-  note; the ids from the previous snapshot stay valid. Send `dedupe: false` to
-  force the full tree.
+- Identical consecutive responses for the same window are replaced by a
+  one-line note; the ids from the previous snapshot stay valid. Send
+  `dedupe: false` to repeat a response, or `full_snapshot: true` to request the
+  complete tree while using incremental mode.
 - A screenshot is also omitted when the tree is unchanged **and** a coarse
   perceptual diff says the frame is static: the helper reduces each capture to a
   64×36 luminance thumbnail and counts cells that moved by more than 6/255.

@@ -5,7 +5,7 @@
 //! stable `[ID: n]` that maps to the `element_index` accepted by
 //! `click_element` / `set_value` / `perform_secondary_action`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr;
 use std::time::Duration;
@@ -77,6 +77,114 @@ pub struct Snapshot {
     pub selected_text: Option<String>,
     pub selected_elements: Option<Vec<String>>,
     pub document_text: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ElementKey {
+    Runtime(Vec<i32>),
+    Automation(String, String),
+    Fallback(String, String, String, i32, i32, i32, i32),
+}
+
+#[derive(Clone)]
+struct SentSnapshot {
+    nodes: HashMap<usize, Node>,
+    focused_element: Option<String>,
+    selected_text: Option<String>,
+    selected_elements: Option<Vec<String>>,
+    document_text: Option<String>,
+    compact: bool,
+    visible_only: bool,
+    include_text: bool,
+    title: String,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct WindowSnapshot {
+    nodes: Vec<Option<Node>>,
+    elements: Vec<Option<IUIAutomationElement>>,
+    by_key: HashMap<ElementKey, usize>,
+    last_sent: Option<SentSnapshot>,
+}
+
+impl WindowSnapshot {
+    fn assign_key(&mut self, key: ElementKey) -> usize {
+        let index = self.by_key.get(&key).copied().unwrap_or_else(|| {
+            let index = self.nodes.len();
+            self.nodes.push(None);
+            self.elements.push(None);
+            self.by_key.insert(key.clone(), index);
+            index
+        });
+        index
+    }
+
+    fn assign(&mut self, node: &Node, element: &IUIAutomationElement) -> (usize, ElementKey) {
+        let key = element_key(node);
+        let index = self.assign_key(key.clone());
+        let mut stored = node.clone();
+        stored.index = index;
+        self.nodes[index] = Some(stored);
+        self.elements[index] = Some(element.clone());
+        (index, key)
+    }
+
+    fn remove_missing(&mut self, seen: &HashSet<ElementKey>) {
+        let removed: Vec<(ElementKey, usize)> = self
+            .by_key
+            .iter()
+            .filter(|(key, _)| !seen.contains(*key))
+            .map(|(key, index)| (key.clone(), *index))
+            .collect();
+        for (key, index) in removed {
+            self.by_key.remove(&key);
+            self.nodes[index] = None;
+            self.elements[index] = None;
+        }
+    }
+
+    fn cached_node(&self, index: usize) -> Result<Node, String> {
+        self.nodes
+            .get(index)
+            .and_then(Option::as_ref)
+            .cloned()
+            .ok_or_else(|| self.missing_index_error(index))
+    }
+
+    fn cached_element(&self, index: usize) -> Result<IUIAutomationElement, String> {
+        self.elements
+            .get(index)
+            .and_then(Option::as_ref)
+            .cloned()
+            .ok_or_else(|| self.missing_index_error(index))
+    }
+
+    fn missing_index_error(&self, index: usize) -> String {
+        if index < self.nodes.len() {
+            format!("element_index {index} was removed; call get_window_state again")
+        } else {
+            format!("element_index {index} is not part of the current snapshot")
+        }
+    }
+}
+
+fn element_key(node: &Node) -> ElementKey {
+    if !node.runtime_id.is_empty() {
+        ElementKey::Runtime(node.runtime_id.clone())
+    } else if !node.automation_id.is_empty() {
+        ElementKey::Automation(node.role.clone(), node.automation_id.clone())
+    } else {
+        ElementKey::Fallback(
+            node.role.clone(),
+            node.name.clone(),
+            node.value.clone(),
+            node.rect.left,
+            node.rect.top,
+            node.rect.right,
+            node.rect.bottom,
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,7 +269,7 @@ pub struct Uia {
     automation: IUIAutomation,
     walker: IUIAutomationTreeWalker,
     cache: IUIAutomationCacheRequest,
-    snapshots: HashMap<i64, (Vec<Node>, Vec<IUIAutomationElement>)>,
+    snapshots: HashMap<i64, WindowSnapshot>,
 }
 
 fn role_for(control_type: i32) -> &'static str {
@@ -303,7 +411,12 @@ impl Uia {
             let _ = cache.SetTreeScope(TreeScope_Subtree);
             let _ = cache.SetAutomationElementMode(AutomationElementMode_Full);
         }
-        Ok(Self { automation, walker, cache, snapshots: HashMap::new() })
+        Ok(Self {
+            automation,
+            walker,
+            cache,
+            snapshots: HashMap::new(),
+        })
     }
 
     pub fn element_from_handle(&self, hwnd: HWND) -> Result<IUIAutomationElement, String> {
@@ -328,6 +441,8 @@ impl Uia {
         walk_budget: std::time::Duration,
         compact: bool,
         visible_only: bool,
+        model_snapshot: bool,
+        incremental: bool,
     ) -> Result<Snapshot, String> {
         let root = self.element_from_handle(hwnd)?;
         let mut raw: Vec<RawNode> = Vec::new();
@@ -342,19 +457,49 @@ impl Uia {
             emit(&raw, root_index, 0, &mut nodes, &mut elements, visible_only, compact);
         }
 
-        let mut text = String::new();
+        let mut live_indices = HashSet::new();
+        let mut live_keys = HashSet::new();
+        {
+            let cache = self.snapshots.entry(window_id).or_default();
+
+            // Assign indices in rendered tree order first, then assign stable
+            // indices to collected nodes hidden by compact/visible_only.
+            for (node, element) in nodes.iter_mut().zip(elements.iter()) {
+                if node.index == usize::MAX {
+                    continue;
+                }
+                let (stable_index, key) = cache.assign(node, element);
+                node.index = stable_index;
+                live_indices.insert(stable_index);
+                live_keys.insert(key);
+            }
+            for raw_node in &mut raw {
+                if raw_node.node.index == usize::MAX {
+                    continue;
+                }
+                let (stable_index, key) = cache.assign(&raw_node.node, &raw_node.element);
+                raw_node.node.index = stable_index;
+                live_indices.insert(stable_index);
+                live_keys.insert(key);
+            }
+            for node in &mut nodes {
+                if node.index == usize::MAX {
+                    continue;
+                }
+                if let Some(stable_index) = cache.by_key.get(&element_key(node)) {
+                    node.index = *stable_index;
+                }
+            }
+
+            if !truncated {
+                cache.remove_missing(&live_keys);
+            }
+        }
+
         let title = raw
             .get(root_index.unwrap_or(0))
             .map(|raw| raw.node.name.clone())
             .unwrap_or_default();
-        text.push_str(&format!("Window: \"{title}\""));
-        text.push('\n');
-        for node in &nodes {
-            render_node(&mut text, node, compact);
-        }
-        if truncated {
-            text.push_str("(truncated: the accessibility tree exceeded the helper's traversal limit)\n");
-        }
 
         let focused_element = if crate::sys::is_foreground(hwnd) {
             self.focused_label(&root)
@@ -371,21 +516,47 @@ impl Uia {
             (None, None, None)
         };
 
-        if let Some(focused) = &focused_element {
-            text.push_str(&format!("The focused UI element is {focused}\n"));
-        }
-        if let Some(document) = &document_text {
-            text.push_str("Document text: ```\n");
-            text.push_str(document);
-            text.push_str("\n```\n");
-        }
-        if let Some(selected) = &selected_text {
-            text.push_str("Selected text: ```\n");
-            text.push_str(selected);
-            text.push_str("\n```\n");
-        }
-
-        self.snapshots.insert(window_id, (nodes.clone(), elements.clone()));
+        let text = if model_snapshot {
+            let cache = self.snapshots.entry(window_id).or_default();
+            let previous = cache.last_sent.clone();
+            let generation = previous.as_ref().map_or(1, |sent| sent.generation + 1);
+            let current = SentSnapshot {
+                nodes: nodes
+                    .iter()
+                    .filter(|node| node.index != usize::MAX)
+                    .map(|node| (node.index, node.clone()))
+                    .collect(),
+                focused_element: focused_element.clone(),
+                selected_text: selected_text.clone(),
+                selected_elements: selected_elements.clone(),
+                document_text: document_text.clone(),
+                compact,
+                visible_only,
+                include_text,
+                title: title.clone(),
+                generation,
+            };
+            let (rendered, sent) = render_model_snapshot(
+                previous.as_ref(),
+                &current,
+                &live_indices,
+                truncated,
+                incremental,
+                &nodes,
+            );
+            cache.last_sent = Some(sent);
+            rendered
+        } else {
+            render_full_tree(
+                &title,
+                &nodes,
+                compact,
+                truncated,
+                &focused_element,
+                &document_text,
+                &selected_text,
+            )
+        };
 
         Ok(Snapshot {
             tree: text,
@@ -398,7 +569,8 @@ impl Uia {
         })
     }
 
-    /// Poll UI Automation locally; every poll replaces this window's cached indices.
+    /// Poll UI Automation locally; every poll refreshes the live cache while
+    /// preserving stable element indices and the last model-sent baseline.
     pub fn wait_for(
         &mut self,
         window_id: i64,
@@ -418,7 +590,7 @@ impl Uia {
             check_wait_interrupt()?;
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             let walk_budget = wait_walk_budget(remaining);
-            let snapshot = match self.snapshot(window_id, hwnd, false, walk_budget, true, true) {
+            let snapshot = match self.snapshot(window_id, hwnd, false, walk_budget, true, true, false, false) {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     check_wait_interrupt()?;
@@ -589,11 +761,7 @@ impl Uia {
         let role = role_for(control_type).to_string();
         let name = bstr(unsafe { element.CachedName() });
         let automation_id = bstr(unsafe { element.CachedAutomationId() });
-        let runtime_id = if automation_id.is_empty() {
-            runtime_id(element)
-        } else {
-            Vec::new()
-        };
+        let runtime_id = runtime_id(element);
         let mut description = bstr(unsafe { element.CachedHelpText() });
         if description.is_empty() {
             description = bstr(unsafe { element.CachedItemStatus() });
@@ -797,25 +965,19 @@ impl Uia {
     }
 
     pub fn cached_element(&self, window_id: i64, index: usize) -> Result<IUIAutomationElement, String> {
-        let (_, elements) = self
+        let snapshot = self
             .snapshots
             .get(&window_id)
             .ok_or_else(|| "no accessibility snapshot is available for this window; call get_window_state first".to_string())?;
-        elements
-            .get(index)
-            .cloned()
-            .ok_or_else(|| format!("element_index {index} is not part of the current snapshot"))
+        snapshot.cached_element(index)
     }
 
     pub fn cached_node(&self, window_id: i64, index: usize) -> Result<Node, String> {
-        let (nodes, _) = self
+        let snapshot = self
             .snapshots
             .get(&window_id)
             .ok_or_else(|| "no accessibility snapshot is available for this window; call get_window_state first".to_string())?;
-        nodes
-            .get(index)
-            .cloned()
-            .ok_or_else(|| format!("element_index {index} is not part of the current snapshot"))
+        snapshot.cached_node(index)
     }
 
     /// Re-read the element right before acting: the cached rectangle may be stale.
@@ -1100,6 +1262,183 @@ fn escape(value: &str) -> String {
     value.replace('\r', " ").replace('\n', "\\n")
 }
 
+fn node_changed(old: &Node, new: &Node) -> bool {
+    old.depth != new.depth
+        || old.role != new.role
+        || old.name != new.name
+        || old.automation_id != new.automation_id
+        || old.value != new.value
+        || old.description != new.description
+        || old.states != new.states
+        || old.actions != new.actions
+        || old.rect.left != new.rect.left
+        || old.rect.top != new.rect.top
+        || old.rect.right != new.rect.right
+        || old.rect.bottom != new.rect.bottom
+        || old.offscreen != new.offscreen
+}
+
+fn render_full_tree(
+    title: &str,
+    nodes: &[Node],
+    compact: bool,
+    truncated: bool,
+    focused_element: &Option<String>,
+    document_text: &Option<String>,
+    selected_text: &Option<String>,
+) -> String {
+    let mut text = format!("Window: \"{}\"\n", escape(title));
+    for node in nodes {
+        render_node(&mut text, node, compact);
+    }
+    if truncated {
+        text.push_str("(truncated: the accessibility tree exceeded the helper's traversal limit)\n");
+    }
+    if let Some(focused) = focused_element {
+        text.push_str(&format!("The focused UI element is {focused}\n"));
+    }
+    if let Some(document) = document_text {
+        text.push_str("Document text: ```\n");
+        text.push_str(document);
+        text.push_str("\n```\n");
+    }
+    if let Some(selected) = selected_text {
+        text.push_str("Selected text: ```\n");
+        text.push_str(selected);
+        text.push_str("\n```\n");
+    }
+    text
+}
+
+fn render_model_snapshot(
+    previous: Option<&SentSnapshot>,
+    current: &SentSnapshot,
+    live_indices: &HashSet<usize>,
+    truncated: bool,
+    incremental: bool,
+    nodes: &[Node],
+) -> (String, SentSnapshot) {
+    let mut added = Vec::new();
+    let mut changed = Vec::new();
+    let mut removed = Vec::new();
+    let mut projection_changed = false;
+    let mut full_reason = if !incremental {
+        Some("requested")
+    } else if previous.is_none() {
+        Some("first snapshot")
+    } else if truncated {
+        Some("tree truncated")
+    } else {
+        None
+    };
+
+    if let Some(previous) = previous {
+        if previous.compact != current.compact
+            || previous.visible_only != current.visible_only
+            || previous.include_text != current.include_text
+            || previous.title != current.title
+        {
+            full_reason = Some("snapshot options changed");
+        }
+        for (index, node) in &current.nodes {
+            match previous.nodes.get(index) {
+                None => added.push(node),
+                Some(old) if node_changed(old, node) => changed.push(node),
+                Some(_) => {}
+            }
+        }
+        for index in previous.nodes.keys() {
+            if current.nodes.contains_key(index) {
+                continue;
+            }
+            if live_indices.contains(index) {
+                projection_changed = true;
+            } else if !truncated {
+                removed.push(*index);
+            }
+        }
+        if projection_changed && full_reason.is_none() {
+            full_reason = Some("tree projection changed");
+        }
+        let delta_count = added.len() + changed.len() + removed.len();
+        let total = previous.nodes.len().max(current.nodes.len());
+        if total > 0 && (delta_count as f64) / (total as f64) > 0.60 && full_reason.is_none() {
+            full_reason = Some("many elements changed");
+        }
+    }
+
+    if let Some(reason) = full_reason {
+        let mut text = format!(
+            "Full accessibility tree (snapshot {}; reason: {reason})\n",
+            current.generation
+        );
+        text.push_str(&render_full_tree(
+            &current.title,
+            nodes,
+            current.compact,
+            truncated,
+            &current.focused_element,
+            &current.document_text,
+            &current.selected_text,
+        ));
+        return (text, current.clone());
+    }
+
+    let previous = previous.expect("incremental snapshot requires a previous snapshot");
+    let mut text = format!(
+        "Incremental accessibility tree (snapshot {}; base {}) for window \"{}\"\n",
+        current.generation, previous.generation, escape(&current.title)
+    );
+    if added.is_empty() && changed.is_empty() && removed.is_empty()
+        && previous.focused_element == current.focused_element
+        && previous.selected_text == current.selected_text
+        && previous.selected_elements == current.selected_elements
+        && previous.document_text == current.document_text
+    {
+        text.push_str("No elements or text changed.\n");
+    } else {
+        if !added.is_empty() {
+            text.push_str("Added:\n");
+            for node in added {
+                render_node(&mut text, node, current.compact);
+            }
+        }
+        if !changed.is_empty() {
+            text.push_str("Changed:\n");
+            for node in changed {
+                render_node(&mut text, node, current.compact);
+            }
+        }
+        if !removed.is_empty() {
+            text.push_str("Removed element_index: ");
+            text.push_str(&format!("{}\n", removed.iter().map(usize::to_string).collect::<Vec<_>>().join(", ")));
+        }
+        if previous.focused_element != current.focused_element {
+            text.push_str(&format!("Focused element: {}\n", current.focused_element.as_deref().unwrap_or("none")));
+        }
+        if previous.selected_text != current.selected_text {
+            text.push_str("Selected text: ");
+            text.push_str(current.selected_text.as_deref().unwrap_or("cleared"));
+            text.push('\n');
+        }
+        if previous.selected_elements != current.selected_elements {
+            text.push_str("Selected elements: ");
+            text.push_str(&current.selected_elements.as_ref().map(|items| items.join(", ")).unwrap_or_else(|| "cleared".to_string()));
+            text.push('\n');
+        }
+        if previous.document_text != current.document_text {
+            if let Some(document) = &current.document_text {
+                text.push_str("Document text: ```\n");
+                text.push_str(document);
+                text.push_str("\n```\n");
+            } else {
+                text.push_str("Document text cleared.\n");
+            }
+        }
+    }
+    (text, current.clone())
+}
+
 #[cfg(test)]
 mod wait_tests {
     use super::*;
@@ -1114,6 +1453,120 @@ mod wait_tests {
             value: value.to_string(),
             ..Default::default()
         }
+    }
+
+    fn sent(nodes: Vec<Node>, generation: u64) -> SentSnapshot {
+        SentSnapshot {
+            nodes: nodes.into_iter().map(|node| (node.index, node)).collect(),
+            focused_element: None,
+            selected_text: None,
+            selected_elements: None,
+            document_text: None,
+            compact: true,
+            visible_only: true,
+            include_text: true,
+            title: "Window".to_string(),
+            generation,
+        }
+    }
+
+    #[test]
+    fn runtime_ids_keep_indices_stable_and_deleted_indices_are_never_reused() {
+        let mut snapshot = WindowSnapshot::default();
+        let key = ElementKey::Runtime(vec![9, 4, 2]);
+        let original = snapshot.assign_key(key.clone());
+        let same = snapshot.assign_key(key.clone());
+        assert_eq!(same, original);
+
+        snapshot.remove_missing(&HashSet::new());
+        assert!(snapshot.cached_node(original).unwrap_err().contains("was removed"));
+
+        let recreated = snapshot.assign_key(key);
+        assert_ne!(recreated, original);
+        assert!(recreated > original);
+    }
+
+    #[test]
+    fn incremental_tree_reports_added_changed_and_removed_indices() {
+        let old_nodes: Vec<Node> = (0..10)
+            .map(|index| Node { index, ..node("button", &format!("Old {index}"), "") })
+            .collect();
+        let previous = sent(old_nodes, 3);
+        let mut changed_a = previous.nodes[&0].clone();
+        changed_a.name = "Renamed".to_string();
+        let added = Node { index: 10, ..node("text", "New", "") };
+        let mut current_nodes: Vec<Node> = previous.nodes.values()
+            .filter(|node| node.index != 9 && node.index != 0)
+            .cloned()
+            .collect();
+        current_nodes.push(changed_a);
+        current_nodes.push(added);
+        let current = sent(current_nodes, 4);
+        let live = (0..9).chain(std::iter::once(10)).collect();
+
+        let (tree, _) = render_model_snapshot(
+            Some(&previous),
+            &current,
+            &live,
+            false,
+            true,
+            &current.nodes.values().cloned().collect::<Vec<_>>(),
+        );
+        assert!(tree.contains("Added:"));
+        assert!(tree.contains("Changed:"));
+        assert!(tree.contains("Removed element_index: 9"));
+    }
+
+    #[test]
+    fn truncated_incremental_snapshot_is_full_and_never_reports_deletions() {
+        let previous = sent(vec![node("button", "Old", "")], 1);
+        let current = sent(Vec::new(), 2);
+        let (tree, _) = render_model_snapshot(
+            Some(&previous),
+            &current,
+            &HashSet::new(),
+            true,
+            true,
+            &[],
+        );
+        assert!(tree.contains("Full accessibility tree"));
+        assert!(tree.contains("tree truncated"));
+        assert!(!tree.contains("Removed element_index"));
+    }
+
+    #[test]
+    fn incremental_first_read_and_large_change_fall_back_to_full_tree() {
+        let first = sent(vec![node("button", "One", "")], 1);
+        let (tree, _) = render_model_snapshot(
+            None,
+            &first,
+            &HashSet::from([4usize]),
+            false,
+            true,
+            &first.nodes.values().cloned().collect::<Vec<_>>(),
+        );
+        assert!(tree.contains("Full accessibility tree"));
+        assert!(tree.contains("first snapshot"));
+
+        let previous_nodes: Vec<Node> = (0..30)
+            .map(|index| Node { index, ..node("button", &format!("Before {index}"), "") })
+            .collect();
+        let current_nodes: Vec<Node> = (0..30)
+            .map(|index| Node { index, ..node("button", &format!("After {index}"), "") })
+            .collect();
+        let previous = sent(previous_nodes, 2);
+        let current = sent(current_nodes, 3);
+        let live = (0..30).collect();
+        let (tree, _) = render_model_snapshot(
+            Some(&previous),
+            &current,
+            &live,
+            false,
+            true,
+            &current.nodes.values().cloned().collect::<Vec<_>>(),
+        );
+        assert!(tree.contains("many elements changed"));
+        assert!(tree.contains("Full accessibility tree"));
     }
 
     #[test]
