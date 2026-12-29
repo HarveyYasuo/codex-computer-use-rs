@@ -585,6 +585,7 @@ impl Uia {
         let mut snapshot_replaced = self.snapshots.contains_key(&window_id);
         let mut first = true;
         let mut baseline: Option<Node> = None;
+        let mut failures = 0;
 
         loop {
             check_wait_interrupt()?;
@@ -594,9 +595,16 @@ impl Uia {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     check_wait_interrupt()?;
-                    return Err(error);
+                    // Pages that are redrawing can fail a single tree read.
+                    failures += 1;
+                    if failures >= 5 || std::time::Instant::now() >= deadline {
+                        return Err(error);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    continue;
                 }
             };
+            failures = 0;
             snapshot_replaced |= !first;
             first = false;
             check_wait_interrupt()?;
