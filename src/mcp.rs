@@ -158,6 +158,19 @@ fn call_tool(app: &mut App, mcp: &mut McpState, params: &Value) -> Result<Value,
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
+    // Speech heard before an action replaces it, so the model can decide again.
+    if changes_desktop(name) {
+        crate::voice::wait_idle();
+        if let Some(said) = crate::voice::take_message() {
+            return Ok(json!({
+                "content": [
+                    text("Not executed: the user spoke before this action. Decide again.".to_string()),
+                    text(said),
+                ],
+                "isError": true,
+            }));
+        }
+    }
     let (mut content, is_error) = match dispatch_tool(app, mcp, name, &arguments) {
         Ok(content) => (content, false),
         Err(message) => (vec![text(message)], true),
@@ -166,6 +179,16 @@ fn call_tool(app: &mut App, mcp: &mut McpState, params: &Value) -> Result<Value,
         content.push(text(said));
     }
     Ok(json!({ "content": content, "isError": is_error }))
+}
+
+fn changes_desktop(name: &str) -> bool {
+    matches!(
+        name,
+        "batch" | "click" | "drag" | "drag_path" | "type_text" | "press_key" | "scroll"
+            | "set_value" | "perform_secondary_action" | "launch_app" | "autodraw_run"
+            | "desktop_click" | "desktop_drag" | "desktop_press_key" | "desktop_scroll"
+            | "desktop_type_text"
+    )
 }
 
 fn dispatch_tool(
@@ -750,6 +773,7 @@ fn dispatch_batch(app: &mut App, mcp: &mut McpState, args: &Value) -> Result<Vec
     let report = run_batch_sequence(
         &steps,
         |step, timeout_override| {
+            crate::voice::wait_idle();
             if crate::voice::has_pending() {
                 return Err("the user spoke; batch stopped before this step".to_string());
             }

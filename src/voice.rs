@@ -26,6 +26,8 @@ const MAX_SAMPLES: usize = RATE as usize * 30;
 const EXPIRES: Duration = Duration::from_secs(120);
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+/// True from the moment F8 goes down until the transcript is queued.
+static BUSY: AtomicBool = AtomicBool::new(false);
 static PENDING: Mutex<Vec<(Instant, String)>> = Mutex::new(Vec::new());
 static TAG: OnceLock<String> = OnceLock::new();
 
@@ -50,6 +52,14 @@ pub fn instructions() -> Option<String> {
             tag()
         )
     })
+}
+
+/// Hold the next action while the user is still speaking.
+pub fn wait_idle() {
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while BUSY.load(Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(30));
+    }
 }
 
 pub fn has_pending() -> bool {
@@ -328,6 +338,7 @@ pub fn start() {
             if !key_down() {
                 continue;
             }
+            BUSY.store(true, Ordering::SeqCst);
             beep(880);
             match record() {
                 Ok(samples) if audible(&samples) => match engine.transcribe(&samples) {
@@ -340,6 +351,7 @@ pub fn start() {
                 Ok(_) => {}
                 Err(error) => eprintln!("codex-computer-use: voice: {error}"),
             }
+            BUSY.store(false, Ordering::SeqCst);
             while key_down() {
                 std::thread::sleep(Duration::from_millis(30));
             }
