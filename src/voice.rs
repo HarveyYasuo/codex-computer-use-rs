@@ -243,14 +243,8 @@ impl Engine {
     }
 }
 
-fn key_down() -> bool {
-    unsafe { GetAsyncKeyState(VK_F8.0 as i32) as u16 & 0x8000 != 0 }
-}
-
-/// Record 16 kHz mono from the default microphone while F8 is held. The
-/// microphone is closed the rest of the time.
-fn record() -> Result<Vec<f32>, String> {
-    let format = WAVEFORMATEX {
+fn pcm_format() -> WAVEFORMATEX {
+    WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_PCM as u16,
         nChannels: 1,
         nSamplesPerSec: RATE,
@@ -258,7 +252,27 @@ fn record() -> Result<Vec<f32>, String> {
         nBlockAlign: 2,
         wBitsPerSample: 16,
         cbSize: 0,
-    };
+    }
+}
+
+fn speech_dir() -> PathBuf {
+    std::env::var_os("CUA_VOICE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
+                .join("BUADive-Computer")
+                .join("voice-0.6")
+        })
+}
+
+fn key_down() -> bool {
+    unsafe { GetAsyncKeyState(VK_F8.0 as i32) as u16 & 0x8000 != 0 }
+}
+
+/// Record 16 kHz mono from the default microphone while F8 is held. The
+/// microphone is closed the rest of the time.
+fn record() -> Result<Vec<f32>, String> {
+    let format = pcm_format();
     let size = std::mem::size_of::<WAVEHDR>() as u32;
     let mut device = HWAVEIN::default();
     let mut buffers = vec![[0i16; CHUNK]; 8];
@@ -321,13 +335,7 @@ fn beep(frequency: u32) {
 pub fn start() {
     ENABLED.store(true, Ordering::SeqCst);
     std::thread::spawn(|| {
-        let dir = std::env::var_os("CUA_VOICE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
-                    .join("BUADive-Computer")
-                    .join("voice-0.6")
-            });
+        let dir = speech_dir();
         let engine = match Engine::load(dir) {
             Ok(engine) => engine,
             Err(error) => return eprintln!("codex-computer-use: voice disabled: {error}"),
@@ -359,6 +367,184 @@ pub fn start() {
     });
 }
 
+/// Hands-free mode (`--listen`): always listening, acts only on speech that
+/// starts with the wake word, and sends it to the newest OpenCode session.
+pub fn listen() -> Result<(), String> {
+    let engine = Engine::load(speech_dir())?;
+    let wake = std::env::var("CUA_WAKE").unwrap_or_else(|_| "computadora".to_string());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        if let Err(error) = capture_phrases(&sender) {
+            eprintln!("microphone: {error}");
+        }
+    });
+    println!("Escuchando. Di \"{wake}\" y tu orden (Ctrl+C para salir).");
+    let mut awake_until: Option<Instant> = None;
+    for samples in receiver {
+        let text = match engine.transcribe(&samples) {
+            Ok(text) if !text.is_empty() => text,
+            Ok(_) => continue,
+            Err(error) => {
+                eprintln!("{error}");
+                continue;
+            }
+        };
+        println!("Oido: {text}");
+        let command = match after_wake(&text, &wake) {
+            Some(command) => command,
+            None if awake_until.is_some_and(|until| Instant::now() < until) => text.clone(),
+            None if is_stop_command(&text) => text.clone(),
+            None => continue,
+        };
+        awake_until = None;
+        if command.is_empty() {
+            // Only the wake word: the next phrase is the order.
+            awake_until = Some(Instant::now() + Duration::from_secs(8));
+            beep(880);
+            continue;
+        }
+        match send_to_opencode(&command) {
+            Ok(()) => beep(1320),
+            Err(error) => {
+                eprintln!("No se pudo enviar a OpenCode: {error}");
+                beep(300);
+            }
+        }
+    }
+    Err("the microphone stopped".to_string())
+}
+
+fn plain(word: &str) -> String {
+    word.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// The order that follows the wake word, if it is among the first three words.
+fn after_wake(text: &str, wake: &str) -> Option<String> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let at = words.iter().take(3).position(|word| plain(word) == plain(wake))?;
+    Some(words[at + 1..].join(" "))
+}
+
+fn opencode(args: &[&str]) -> Result<String, String> {
+    // Run the executable directly: spoken text must never pass through a shell.
+    let program = std::env::var("CUA_OPENCODE").unwrap_or_else(|_| "opencode".to_string());
+    let output = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .map_err(|e| format!("could not run opencode: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.status.success() {
+        return Err(format!("{stdout}{}", String::from_utf8_lossy(&output.stderr)));
+    }
+    Ok(stdout)
+}
+
+fn first_session_id(json: &str) -> Option<String> {
+    let start = json.find("\"ses_")? + 1;
+    let length = json[start..].find('"')?;
+    Some(json[start..start + length].to_string())
+}
+
+fn send_to_opencode(command: &str) -> Result<(), String> {
+    let session = match std::env::var("CUA_SESSION") {
+        Ok(session) => session,
+        Err(_) => first_session_id(&opencode(&["api", "session.list", "--param", "limit=1"])?)
+            .ok_or_else(|| "no OpenCode session found; open one first".to_string())?,
+    };
+    if is_stop_command(command) {
+        opencode(&["api", "POST", &format!("/api/session/{session}/interrupt")])?;
+        println!("Detenido ({session})");
+        return Ok(());
+    }
+    let body = serde_json::json!({ "text": command, "delivery": "steer" }).to_string();
+    opencode(&["api", "POST", &format!("/api/session/{session}/prompt"), "--data", &body])?;
+    println!("Enviado a {session}: {command}");
+    Ok(())
+}
+
+fn level(samples: &[f32]) -> f32 {
+    (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt()
+}
+
+/// Splits the microphone stream into phrases by loudness.
+#[derive(Default)]
+struct Phrases {
+    noise: f32,
+    buffer: Vec<f32>,
+    speaking: bool,
+    quiet_chunks: usize,
+}
+
+impl Phrases {
+    fn push(&mut self, chunk: &[f32]) -> Option<Vec<f32>> {
+        let loud = level(chunk) > (self.noise * 3.0).max(0.012);
+        if !self.speaking {
+            if !loud {
+                // Track room noise and keep 300 ms so first syllables survive.
+                self.noise = self.noise * 0.9 + level(chunk) * 0.1;
+                self.buffer.extend_from_slice(chunk);
+                let extra = self.buffer.len().saturating_sub(CHUNK * 3);
+                self.buffer.drain(..extra);
+                return None;
+            }
+            self.speaking = true;
+        }
+        self.buffer.extend_from_slice(chunk);
+        self.quiet_chunks = if loud { 0 } else { self.quiet_chunks + 1 };
+        if self.quiet_chunks < 8 && self.buffer.len() < RATE as usize * 20 {
+            return None;
+        }
+        self.speaking = false;
+        self.quiet_chunks = 0;
+        let phrase = std::mem::take(&mut self.buffer);
+        audible(&phrase).then_some(phrase)
+    }
+}
+
+fn capture_phrases(sender: &std::sync::mpsc::Sender<Vec<f32>>) -> Result<(), String> {
+    let format = pcm_format();
+    let size = std::mem::size_of::<WAVEHDR>() as u32;
+    let mut device = HWAVEIN::default();
+    let mut buffers = vec![[0i16; CHUNK]; 16];
+    let mut phrases = Phrases::default();
+    unsafe {
+        let code = waveInOpen(Some(&mut device), WAVE_MAPPER, &format, None, None, CALLBACK_NULL);
+        if code != 0 {
+            return Err(format!("could not open the microphone (code {code})"));
+        }
+        let mut headers: Vec<WAVEHDR> = buffers
+            .iter_mut()
+            .map(|buffer| WAVEHDR {
+                lpData: windows::core::PSTR(buffer.as_mut_ptr().cast()),
+                dwBufferLength: (CHUNK * 2) as u32,
+                ..Default::default()
+            })
+            .collect();
+        for header in &mut headers {
+            waveInPrepareHeader(device, header, size);
+            waveInAddBuffer(device, header, size);
+        }
+        waveInStart(device);
+        let mut next = 0;
+        loop {
+            let flags = std::ptr::read_volatile(std::ptr::addr_of!(headers[next].dwFlags));
+            if flags & WHDR_DONE == 0 {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            let length = headers[next].dwBytesRecorded as usize / 2;
+            let chunk: Vec<f32> = buffers[next][..length].iter().map(|&s| s as f32 / 32768.0).collect();
+            waveInAddBuffer(device, &mut headers[next], size);
+            next = (next + 1) % headers.len();
+            if let Some(phrase) = phrases.push(&chunk) {
+                if sender.send(phrase).is_err() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,6 +554,14 @@ mod tests {
         assert!(is_stop_command("¡Para ya!"));
         assert!(is_stop_command("Detente."));
         assert!(!is_stop_command("busca videos para niños"));
+    }
+
+    #[test]
+    fn only_speech_with_the_wake_word_is_an_order() {
+        assert_eq!(after_wake("Oye, computadora, abre Paint.", "computadora").as_deref(), Some("abre Paint."));
+        assert_eq!(after_wake("Computadora.", "computadora").as_deref(), Some(""));
+        assert_eq!(after_wake("hoy compré una computadora", "computadora"), None);
+        assert_eq!(first_session_id(r#"{"data":[{"id":"ses_abc1"}]}"#).as_deref(), Some("ses_abc1"));
     }
 
     #[test]

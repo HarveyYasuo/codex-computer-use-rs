@@ -145,6 +145,13 @@ fn main() {
         print_usage();
         return;
     }
+    if std::env::args().any(|arg| arg == "--listen") {
+        if let Err(error) = voice::listen() {
+            eprintln!("voice listener failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     sys::init_dpi();
 
     if args.system_cursor_manager {
