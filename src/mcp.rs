@@ -140,7 +140,7 @@ fn initialize_result(params: &Value) -> Value {
             "name": "computer-use",
             "version": env!("CARGO_PKG_VERSION"),
         },
-        "instructions": INSTRUCTIONS,
+        "instructions": format!("{INSTRUCTIONS}{}", crate::voice::instructions().unwrap_or_default()),
     })
 }
 
@@ -158,13 +158,14 @@ fn call_tool(app: &mut App, mcp: &mut McpState, params: &Value) -> Result<Value,
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
-    match dispatch_tool(app, mcp, name, &arguments) {
-        Ok(content) => Ok(json!({ "content": content, "isError": false })),
-        Err(message) => Ok(json!({
-            "content": [{ "type": "text", "text": message }],
-            "isError": true,
-        })),
+    let (mut content, is_error) = match dispatch_tool(app, mcp, name, &arguments) {
+        Ok(content) => (content, false),
+        Err(message) => (vec![text(message)], true),
+    };
+    if let Some(said) = crate::voice::take_message() {
+        content.push(text(said));
     }
+    Ok(json!({ "content": content, "isError": is_error }))
 }
 
 fn dispatch_tool(
@@ -749,6 +750,9 @@ fn dispatch_batch(app: &mut App, mcp: &mut McpState, args: &Value) -> Result<Vec
     let report = run_batch_sequence(
         &steps,
         |step, timeout_override| {
+            if crate::voice::has_pending() {
+                return Err("the user spoke; batch stopped before this step".to_string());
+            }
             let mut step_args = step.arguments.clone();
             if let Some(timeout_ms) = timeout_override {
                 step_args["timeout_ms"] = json!(timeout_ms);

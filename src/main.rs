@@ -16,6 +16,7 @@ mod overlay;
 mod protocol;
 mod sys;
 mod uia;
+mod voice;
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
@@ -167,6 +168,9 @@ fn main() {
     overlay::start();
 
     if args.mcp {
+        if std::env::args().any(|arg| arg == "--voice") {
+            voice::start();
+        }
         if let Err(error) = mcp::serve() {
             eprintln!("computer-use MCP server failed: {error}");
             std::process::exit(1);

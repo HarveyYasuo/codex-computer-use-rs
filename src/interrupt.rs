@@ -140,6 +140,13 @@ pub fn stop_message_if_requested() -> Option<&'static str> {
     requested().then_some(STOP_MESSAGE)
 }
 
+/// A spoken "stop": same effect as Escape, also while the model is thinking.
+pub fn request_stop() {
+    *INTERRUPT_SESSION.lock().unwrap() = ACTIVE_SESSION.lock().unwrap().clone();
+    INTERRUPT_AT_MS.store(now_ms(), Ordering::SeqCst);
+    INTERRUPT_ACTIVE.store(true, Ordering::SeqCst);
+}
+
 /// Consume a pending, recent Escape that belongs to the active session.
 pub fn take_interrupt() -> bool {
     if !INTERRUPT_ACTIVE.swap(false, Ordering::SeqCst) {
