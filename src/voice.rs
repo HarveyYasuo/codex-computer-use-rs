@@ -84,7 +84,7 @@ fn is_stop_command(text: &str) -> bool {
         .filter(|c| c.is_alphanumeric() || c.is_whitespace())
         .collect();
     matches!(
-        words.split_whitespace().collect::<Vec<_>>().join(" ").as_str(),
+        words.split_whitespace().filter(|w| !matches!(*w, "ahora" | "ya" | "oye")).collect::<Vec<_>>().join(" ").as_str(),
         "para" | "para ya" | "detente" | "alto" | "cancela" | "cancelar" | "stop"
     )
 }
